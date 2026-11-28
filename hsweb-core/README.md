@@ -27,6 +27,12 @@
 
 实现位于 `hsweb-core/src/main/java/org/hswebframework/web/bean/FastBeanCopier.java`，使用独立的 `PropertyUtilsBean` 和内省扩展点，不修改全局 BeanUtils 配置，复用现有代码生成、类型转换和缓存。
 
+`Converter.convert(value, ResolvableType)` 保留完整目标类型；默认转换器递归绑定 Map、集合和数组，
+支持 `Map<String,List<Record>>` 及泛型 Bean/record 的类型变量。生成的 copier 缓存属性类型元信息，
+不在每次复制时反射，也不新增全局类型注册表。旧 Class/Class[] 转换契约保留；
+已有自定义 Converter 通过默认方法继续收到该契约，需要完整类型的自定义转换器可覆写新方法。
+Map 的已匹配叶子保留原对象；转换嵌套泛型键时不复用原键域比较器。
+
 Bean 属性复制每次只读取一次实际参与复制的源属性，空值保持现有跳过写入的语义；include/ignore 排除的属性不读取，getter 抛出的异常继续传播。null 忽略集合与 null varargs 均视为无忽略项。Bean 转普通 Map 保持浅复制，嵌套的 Throwable 保留原引用，不自动展开、丢弃或转成字符串。
 
 Bean/record 转 Map 时排除 `transient` 字段（包含继承字段）及 JavaBeans `java.beans.Transient` 标记的属性，排除发生在调用 getter 前，显式 include 也不会导出这些属性。`@Transient(false)` 不排除属性，但不能覆盖字段上的 `transient`。此规则不影响 Bean→Bean、Map→Bean、Bean→record、Map→Map 和 `getProperty` 按名称取值。

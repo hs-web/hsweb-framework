@@ -255,8 +255,9 @@ public final class FastBeanCopier {
         try {
             @SuppressWarnings("all")
             Proxy<RecordCopier> proxy = Proxy
-                .create(RecordCopier.class, new Class[]{source, target})
-                .addMethod(method);
+                .create(RecordCopier.class, new Class[]{source, target});
+            addGenericFields(proxy, target, createRecordProperty(target));
+            proxy.addMethod(method);
             return proxy.newInstance();
         } catch (Exception e) {
             log.error("创建record copy代理对象失败:\n{}", method, e);
@@ -325,8 +326,11 @@ public final class FastBeanCopier {
         try {
             @SuppressWarnings("all")
             Proxy<Copier> proxy = Proxy
-                .create(Copier.class, new Class[]{source, target})
-                .addMethod(method);
+                .create(Copier.class, new Class[]{source, target});
+            if (!targetIsMap) {
+                addGenericFields(proxy, target, createProperty(target, true));
+            }
+            proxy.addMethod(method);
             Copier copier = proxy.newInstance();
             if (sourceIsExtendable && targetIsMap) {
                 copier = new ExtendableToMapCopier(copier);
@@ -420,10 +424,11 @@ public final class FastBeanCopier {
                     .get(sourceProperty.getType())
                     .getName() + ".valueOf(" + valueExpression + ")";
             }
-            String generic = resolveRecordGenericCode(component);
+            String generic = component.getGenericType() != type ? "$$__type_" + name
+                : getTypeName(type) + ".class,org.hswebframework.web.bean.FastBeanCopier.EMPTY_CLASS_ARRAY";
             code.append("Object $$__value=(Object)(").append(valueExpression).append(");\n\t\t");
             code.append("if($$__value!=null){\n\t\t\t");
-            if (requiresRecordGenericConversion(component, type)) {
+            if (component.getGenericType() != type) {
                 code.append(varName).append("=").append(convertValueCode(type, generic)).append(";\n\t\t");
             } else {
                 code.append("if(").append(directAssignableCode(type, "$$__value")).append("){\n\t\t\t");
@@ -442,9 +447,31 @@ public final class FastBeanCopier {
         return code.toString();
     }
 
-    private static boolean requiresRecordGenericConversion(RecordComponent component, Class<?> type) {
-        return ResolvableType.forType(component.getGenericType()).hasGenerics()
-            && (Collection.class.isAssignableFrom(type) || Map.class.isAssignableFrom(type));
+    private static void addGenericFields(Proxy<?> proxy, Class<?> target, Map<String, ClassProperty> properties) {
+        for (String name : properties.keySet()) {
+            if (resolvePropertyType(target, name).getType() instanceof Class<?>) {
+                continue;
+            }
+            proxy.addField("private static final org.springframework.core.ResolvableType $$__type_" + name
+                + "=org.hswebframework.web.bean.FastBeanCopier.resolvePropertyType("
+                + getTypeName(target) + ".class,\"" + name + "\");");
+        }
+    }
+
+    public static ResolvableType resolvePropertyType(Class<?> target, String name) {
+        if (target.isRecord()) {
+            for (RecordComponent component : target.getRecordComponents()) {
+                if (component.getName().equals(name)) {
+                    return ResolvableType.forType(component.getGenericType());
+                }
+            }
+        }
+        for (PropertyDescriptor property : propertyUtils.getPropertyDescriptors(target)) {
+            if (property.getName().equals(name) && property.getWriteMethod() != null) {
+                return ResolvableType.forMethodParameter(property.getWriteMethod(), 0, target);
+            }
+        }
+        return ResolvableType.NONE;
     }
 
     private static String createCopierCode(Class<?> source, Class<?> target) {
@@ -615,25 +642,12 @@ public final class FastBeanCopier {
             return (targetBeanType, targetType) -> {
                 String getterCode = "$$__value";
 
-                String generic = "org.hswebframework.web.bean.FastBeanCopier.EMPTY_CLASS_ARRAY";
-                Field field = ReflectionUtils.findField(targetBeanType, name);
-                boolean hasGeneric = false;
-                if (field != null) {
-                    ResolvableType fieldType = ResolvableType.forField(
-                        field,
-                        ResolvableType.forClass(targetBeanType).as(field.getDeclaringClass()));
-                    String[] arr = Arrays.stream(fieldType.getGenerics())
-                                         .map(ResolvableType::resolve)
-                                         .filter(Objects::nonNull)
-                                         .map(t -> t.getName().concat(".class"))
-                                         .toArray(String[]::new);
-                    if (arr.length > 0) {
-                        generic = "new Class[]{" + String.join(",", arr) + "}";
-                        hasGeneric = true;
-                    }
-                }
+                ResolvableType propertyType = resolvePropertyType(targetBeanType, name);
+                boolean hasGeneric = propertyType != ResolvableType.NONE
+                    && !(propertyType.getType() instanceof Class<?>);
                 String convert = "converter.convert((Object)(" + (isPrimitive() ? castWrapper(getterCode) : getterCode) + "),"
-                    + getTypeName(targetType) + ".class," + generic + ")";
+                    + (hasGeneric ? "$$__type_" + name : getTypeName(targetType)
+                    + ".class,org.hswebframework.web.bean.FastBeanCopier.EMPTY_CLASS_ARRAY") + ")";
                 StringBuilder convertCode = new StringBuilder();
 
                 if (targetType != getType()) {
@@ -681,7 +695,9 @@ public final class FastBeanCopier {
                                    .append(")");
                     }
                 } else {
-                    if (Cloneable.class.isAssignableFrom(targetType)) {
+                    if (hasGeneric) {
+                        convertCode.append("(").append(getTypeName()).append(")").append(convert);
+                    } else if (Cloneable.class.isAssignableFrom(targetType)) {
                         try {
                             convertCode
                                 .append("(")
@@ -693,14 +709,7 @@ public final class FastBeanCopier {
                             convertCode.append(getterCode);
                         }
                     } else {
-                        if ((Map.class.isAssignableFrom(targetType)
-                            || Collection.class.isAssignableFrom(type)) && hasGeneric) {
-                            convertCode.append("(").append(getTypeName()).append(")").append(convert);
-                        } else {
-                            convertCode.append("(").append(getTypeName()).append(")").append(getterCode);
-//                            convertCode.append(getterCode);
-                        }
-
+                        convertCode.append("(").append(getTypeName()).append(")").append(getterCode);
                     }
 
                 }
@@ -785,19 +794,6 @@ public final class FastBeanCopier {
     }
 
 
-    private static String resolveRecordGenericCode(RecordComponent component) {
-        Class<?>[] genericTypes = Arrays.stream(ResolvableType.forType(component.getGenericType()).getGenerics())
-                                        .map(ResolvableType::getRawClass)
-                                        .filter(Objects::nonNull)
-                                        .toArray(Class[]::new);
-        if (genericTypes.length == 0) {
-            return "org.hswebframework.web.bean.FastBeanCopier.EMPTY_CLASS_ARRAY";
-        }
-        return "new Class[]{" + Arrays.stream(genericTypes)
-                                      .map(type -> getTypeName(type) + ".class")
-                                      .collect(Collectors.joining(",")) + "}";
-    }
-
     private static String getTypeName(Class<?> type) {
         if (type.isArray()) {
             return getTypeName(type.getComponentType()) + "[]";
@@ -842,7 +838,7 @@ public final class FastBeanCopier {
     }
 
     private static String convertValueCode(Class<?> type, String generic) {
-        String converted = "converter.convert($$__value," + getTypeName(type) + ".class," + generic + ")";
+        String converted = "converter.convert($$__value," + generic + ")";
         if (!type.isPrimitive()) {
             return "(" + getTypeName(type) + ")" + converted;
         }
@@ -862,6 +858,80 @@ public final class FastBeanCopier {
 
         public void setBeanFactory(BeanFactory beanFactory) {
             this.beanFactory = beanFactory;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T convert(Object source, ResolvableType targetType) {
+            if (source == null) {
+                return null;
+            }
+            Class<?> targetClass = targetType.toClass();
+            if (targetType.isArray()) {
+                ResolvableType component = targetType.getComponentType();
+                Collection<?> values = sourceCollection(source);
+                Object array = Array.newInstance(component.toClass(), values.size());
+                int index = 0;
+                for (Object value : values) {
+                    Array.set(array, index++, convert(value, component));
+                }
+                return (T) array;
+            }
+            if (!targetType.hasGenerics()) {
+                return targetClass.isInstance(source) ? (T) source
+                    : (T) convert(source, targetClass, EMPTY_CLASS_ARRAY);
+            }
+            if (Collection.class.isAssignableFrom(targetClass)) {
+                Collection<Object> result = (Collection<Object>) newCollection(targetClass);
+                ResolvableType element = targetType.as(Collection.class).getGeneric(0);
+                for (Object value : sourceCollection(source)) {
+                    result.add(convert(value, element));
+                }
+                return (T) result;
+            }
+            if (Map.class.isAssignableFrom(targetClass)) {
+                Map<?, ?> original = source instanceof Map<?, ?> map ? map : convert(source, Map.class, EMPTY_CLASS_ARRAY);
+                ResolvableType mapType = targetType.as(Map.class);
+                ResolvableType keyType = mapType.getGeneric(0);
+                ResolvableType valueType = mapType.getGeneric(1);
+                Map<Object, Object> result;
+                if (targetClass == Map.class) {
+                    result = keyType.hasGenerics() ? Maps.newLinkedHashMapWithExpectedSize(original.size())
+                        : newMap(original, keyType.toClass());
+                } else {
+                    result = (Map<Object, Object>) beanFactory.newInstance(targetClass);
+                }
+                original.forEach((key, value) -> result.put(convert(key, keyType), convert(value, valueType)));
+                return (T) result;
+            }
+            // 泛型 Bean/record 的字段类型变量在本次目标类型中解析，不进入全局缓存。
+            Converter contextual = new Converter() {
+                @Override
+                public <R> R convert(Object value, Class<R> type, Class[] generics) {
+                    return DefaultConverter.this.convert(value, type, generics);
+                }
+
+                @Override
+                public <R> R convert(Object value, ResolvableType propertyType) {
+                    return DefaultConverter.this.convert(value, ResolvableType.forType(propertyType.getType(), targetType));
+                }
+            };
+            return targetClass.isRecord()
+                ? (T) copyToRecord(source, targetClass, contextual, Collections.emptySet())
+                : (T) copy(source, beanFactory.newInstance(targetClass), contextual);
+        }
+
+        private Collection<?> sourceCollection(Object source) {
+            if (source instanceof Collection<?> collection) {
+                return collection;
+            }
+            if (source.getClass().isArray()) {
+                return new DynamicArrayList(source);
+            }
+            if (source instanceof Map<?, ?> map) {
+                return map.values();
+            }
+            return source instanceof String text ? Arrays.asList(text.split("[,]")) : Collections.singletonList(source);
         }
 
         public Collection<?> newCollection(Class<?> targetClass) {
@@ -943,21 +1013,7 @@ public final class FastBeanCopier {
             }
             if (target.isCollectionType()) {
                 Collection collection = newCollection(targetClass);
-                Collection sourceCollection;
-                if (source instanceof Collection) {
-                    sourceCollection = (Collection) source;
-                } else if (source.getClass().isArray()) {
-                    sourceCollection = new DynamicArrayList(source);
-                } else if (source instanceof Map) {
-                    sourceCollection = ((Map<?, ?>) source).values();
-                } else {
-                    if (source instanceof String) {
-                        String stringValue = ((String) source);
-                        sourceCollection = Arrays.asList(stringValue.split("[,]"));
-                    } else {
-                        sourceCollection = Arrays.asList(source);
-                    }
-                }
+                Collection<?> sourceCollection = sourceCollection(source);
                 //转换泛型
                 if (genericType != null && genericType.length > 0 && genericType[0] != Object.class) {
                     for (Object sourceObj : sourceCollection) {
