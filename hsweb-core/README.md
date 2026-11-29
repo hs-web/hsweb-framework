@@ -32,6 +32,11 @@
 不在每次复制时反射，也不新增全局类型注册表。旧 Class/Class[] 转换契约保留；
 已有自定义 Converter 通过默认方法继续收到该契约，需要完整类型的自定义转换器可覆写新方法。
 Map 的已匹配叶子保留原对象；转换嵌套泛型键时不复用原键域比较器。
+完整类型转换仍使用已注册的 BeanUtils 转换器；没有泛型写入属性的兼容值直接保留。
+容器和具有泛型属性的 Bean/record 继续绑定内部类型，不仅凭原始 Class 匹配跳过转换。
+record 的值转换也优先使用已注册的 BeanUtils 转换器，未注册时才按组件调用规范构造器；转换器异常直接传播，不回退为默认组件值。
+继承属性按声明 setter 的 MethodParameter 和完整实现类型绑定，保留父子类型变量的替换关系。
+record 属性读取、值转换及规范构造器抛出的 RuntimeException 和 Error 原样传播；检查型异常仍包装为 UnsupportedOperationException 并保留 cause。
 
 Bean 属性复制每次只读取一次实际参与复制的源属性，空值保持现有跳过写入的语义；include/ignore 排除的属性不读取，getter 抛出的异常继续传播。null 忽略集合与 null varargs 均视为无忽略项。Bean 转普通 Map 保持浅复制，嵌套的 Throwable 保留原引用，不自动展开、丢弃或转成字符串。
 
@@ -52,6 +57,8 @@ Map 泛型转换保持浅复制语义，仅转换与声明不符的键和值。T
 访问器回归由 `FastBeanCopierBeanTest`、`FastBeanCopierReadOnlyTest`、`FastBeanCopierReadOnceTest`、`FastBeanCopierTransientTest` 和 `FastBeanCopierTest` 覆盖，包括只读源属性、单次取值、导出排除规则、目标可写边界、不同访问器风格、继承泛型、忽略属性、record、全局配置隔离及静态访问器排除。`FastBeanCopierExceptionTest`、`FastBeanCopierExceptionRestoreTest`、`FastBeanCopierExceptionSpiTest` 及 `RemoteExceptionI18nTest` 覆盖异常描述、循环 cause、受控还原、JSON 往返、国际化回退和重译、值转换及双向 SPI 发现。
 
 约定: 如果属性类实现了`Cloneable`接口,在复制的时候将调用`clone`方法.所以如果你实现了`Cloneable`接口,就必须重写`clone`方法并且为`public`修饰的.
+
+泛型 Cloneable 属性在源、目标完整声明类型可赋值且没有未解析泛型时复用 clone；其余情况继续按完整目标类型绑定。已匹配且无需内部泛型绑定的数组保留原引用（包括 Map 键），泛型数组仍逐层还原内部类型。
 
 ### 异常诊断
 

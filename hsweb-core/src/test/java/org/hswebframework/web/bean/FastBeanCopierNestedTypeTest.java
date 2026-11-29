@@ -24,6 +24,26 @@ public class FastBeanCopierNestedTypeTest {
         public List<List<Reading>> getRows() { return result; }
         public void setRows(List<List<Reading>> rows) { result = rows; }
     }
+    public record Leaves(Class<?> type, Optional<String> optional) { }
+    public record Holder<T>(T value) { }
+    public static class CustomValue<T> {
+        private final T content;
+        public CustomValue(T content) { this.content = content; }
+        public T getContent() { return content; }
+    }
+    public record CustomHolder(CustomValue<String> value) { }
+    public record ReadingList(List<Reading> values) { }
+    public record Counter(long value) { }
+    public record CounterHolder(Counter counter) { }
+    public static class InheritedValue<T> {
+        private T value;
+        public T getValue() { return value; }
+        public void setValue(T value) { this.value = value; }
+    }
+    public static class SameName<T> extends InheritedValue<List<T>> { }
+    public static class DifferentName<U> extends InheritedValue<List<U>> { }
+    public static class Middle<T> extends InheritedValue<Map<String, List<T>>> { }
+    public static class Deep<T> extends Middle<List<T>> { }
 
     private Map<String, Object> reading() { return Map.of("id", "point"); }
     private Map<String, Object> groups() { return Map.of("group", List.of(reading())); }
@@ -89,5 +109,106 @@ public class FastBeanCopierNestedTypeTest {
         Map<List<Reading>, String> result = FastBeanCopier.DEFAULT_CONVERT.convert(source, type);
         assertTrue(result instanceof LinkedHashMap);
         assertEquals("value", result.get(List.of(new Reading("point"))));
+    }
+
+    @Test
+    public void preservesCompatibleGenericLeavesWithoutConstructingThem() {
+        Optional<String> value = Optional.of("point");
+        Leaves result = FastBeanCopier.copy(Map.of("type", String.class, "optional", value), Leaves.class);
+        assertSame(String.class, result.type());
+        assertSame(value, result.optional());
+    }
+
+    @Test
+    public void usesRegisteredConvertersBeforeGenericBeanConstruction() {
+        var converters = org.apache.commons.beanutils.BeanUtilsBean.getInstance().getConvertUtils();
+        converters.register(new org.apache.commons.beanutils.Converter() {
+            @Override
+            public <T> T convert(Class<T> type, Object value) {
+                return (T) new CustomValue<>("converted:" + value);
+            }
+        }, CustomValue.class);
+        try {
+            CustomHolder result = FastBeanCopier.copy(Map.of("value", "wire"), CustomHolder.class);
+            assertEquals("converted:wire", result.value().getContent());
+            CustomValue<String> typed = new CustomValue<>("typed");
+            assertSame(typed, FastBeanCopier.copy(Map.of("value", typed), CustomHolder.class).value());
+        } finally {
+            converters.deregister(CustomValue.class);
+        }
+    }
+
+    @Test
+    public void bindsGenericPropertiesEvenWhenTheRawClassAlreadyMatches() {
+        ResolvableType recordType = ResolvableType.forType(new ParameterizedTypeReference<Holder<Reading>>() { }.getType());
+        Holder<Reading> record = FastBeanCopier.DEFAULT_CONVERT.convert(new Holder<>(reading()), recordType);
+        assertEquals("point", record.value().id());
+
+        Bean<Map<String, Object>> source = new Bean<>();
+        source.setGroups(Map.of("group", List.of(reading())));
+        ResolvableType beanType = ResolvableType.forType(new ParameterizedTypeReference<Bean<Reading>>() { }.getType());
+        Bean<Reading> bean = FastBeanCopier.DEFAULT_CONVERT.convert(source, beanType);
+        assertEquals("point", bean.getGroups().get("group").get(0).id());
+    }
+
+    @Test
+    public void keepsTheLegacyCustomConverterContractForGenericProperties() {
+        List<Class<?>> targets = new ArrayList<>();
+        Converter converter = new Converter() {
+            public <T> T convert(Object value, Class<T> type, Class[] generics) {
+                targets.add(type);
+                assertArrayEquals(new Class[]{Reading.class}, generics);
+                return FastBeanCopier.DEFAULT_CONVERT.convert(value, type, generics);
+            }
+        };
+        ReadingList result = FastBeanCopier.copy(Map.of("values", List.of(reading())), new ReadingList(null), converter);
+        assertEquals("point", result.values().get(0).id());
+        assertEquals(List.of(List.class), targets);
+    }
+
+    @Test
+    public void usesRegisteredRecordConvertersBeforeCanonicalConstruction() {
+        var converters = org.apache.commons.beanutils.BeanUtilsBean.getInstance().getConvertUtils();
+        converters.register(new org.apache.commons.beanutils.Converter() {
+            public <T> T convert(Class<T> type, Object value) {
+                return (T) new Counter(Long.parseLong(String.valueOf(value)));
+            }
+        }, Counter.class);
+        try {
+            assertEquals(new Counter(42), FastBeanCopier.copy(Map.of("counter", "42"), CounterHolder.class).counter());
+            assertEquals(new Counter(43), FastBeanCopier.DEFAULT_CONVERT.convert("43", Counter.class, FastBeanCopier.EMPTY_CLASS_ARRAY));
+            ResolvableType mapType = ResolvableType.forType(new ParameterizedTypeReference<Map<String, Counter>>() { }.getType());
+            Map<String, Counter> nested = FastBeanCopier.DEFAULT_CONVERT.convert(Map.of("counter", "45"), mapType);
+            assertEquals(new Counter(45), nested.get("counter"));
+            Counter typed = new Counter(44);
+            assertSame(typed, FastBeanCopier.DEFAULT_CONVERT.convert(typed, ResolvableType.forClass(Counter.class)));
+        } finally {
+            converters.deregister(Counter.class);
+        }
+    }
+
+    @Test
+    public void resolvesInheritedTypeVariablesFromTheirDeclaringClass() {
+        ResolvableType sameType = ResolvableType.forType(new ParameterizedTypeReference<SameName<Reading>>() { }.getType());
+        SameName<Reading> same = FastBeanCopier.DEFAULT_CONVERT.convert(Map.of("value", List.of(reading())), sameType);
+        assertEquals("point", same.getValue().get(0).id());
+
+        ResolvableType otherType = ResolvableType.forType(new ParameterizedTypeReference<DifferentName<Reading>>() { }.getType());
+        DifferentName<Reading> other = FastBeanCopier.DEFAULT_CONVERT.convert(Map.of("value", List.of(reading())), otherType);
+        assertEquals("point", other.getValue().get(0).id());
+    }
+
+    @Test
+    public void resolvesMultiLevelSubstitutionsAndAlreadyMatchingGenericBeans() {
+        ResolvableType deepType = ResolvableType.forType(new ParameterizedTypeReference<Deep<Reading>>() { }.getType());
+        Deep<Reading> deep = FastBeanCopier.DEFAULT_CONVERT.convert(
+            Map.of("value", Map.of("group", List.of(List.of(reading())))), deepType);
+        assertEquals("point", deep.getValue().get("group").get(0).get(0).id());
+
+        SameName<Map<String, Object>> source = new SameName<>();
+        source.setValue(List.of(reading()));
+        ResolvableType type = ResolvableType.forType(new ParameterizedTypeReference<SameName<Reading>>() { }.getType());
+        SameName<Reading> rebound = FastBeanCopier.DEFAULT_CONVERT.convert(source, type);
+        assertEquals("point", rebound.getValue().get(0).id());
     }
 }
