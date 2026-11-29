@@ -28,6 +28,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.RecordComponent;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
@@ -702,11 +704,11 @@ public final class FastBeanCopier {
                                    .append(")");
                     }
                 } else {
-                    // 未解析的类型变量仍需交给本次转换上下文，不能只按原始类复用 clone。
-                    boolean useClone = Cloneable.class.isAssignableFrom(targetType)
-                        && (!hasGeneric || !targetType.isArray() && !propertyType.hasUnresolvableGenerics()
-                            && !genericType.hasUnresolvableGenerics()
-                            && propertyType.isAssignableFrom(genericType));
+                    // 已兼容的属性沿用引用/clone；泛型数组和未解析变量仍交给转换上下文。
+                    boolean needsGenericConversion = hasGeneric
+                        && (targetType.isArray() || !hasResolvedType(propertyType)
+                            || !hasResolvedType(genericType) || !propertyType.isAssignableFrom(genericType));
+                    boolean useClone = Cloneable.class.isAssignableFrom(targetType) && !needsGenericConversion;
                     if (useClone) {
                         try {
                             convertCode
@@ -718,7 +720,7 @@ public final class FastBeanCopier {
                         } catch (Exception e) {
                             convertCode.append(getterCode);
                         }
-                    } else if (hasGeneric) {
+                    } else if (needsGenericConversion) {
                         convertCode.append("(").append(getTypeName()).append(")").append(convert);
                     } else {
                         convertCode.append("(").append(getTypeName()).append(")").append(getterCode);
@@ -730,6 +732,34 @@ public final class FastBeanCopier {
 //                }
                 return convertCode.toString();
             };
+        }
+
+        private static boolean hasResolvedType(ResolvableType type) {
+            if (type == null || type == ResolvableType.NONE || type.hasUnresolvableGenerics()) {
+                return false;
+            }
+            Type value = type.getType();
+            if (!(value instanceof TypeVariable<?>)) {
+                return true;
+            }
+            if (!(type.getSource() instanceof MethodParameter parameter)) {
+                return false;
+            }
+            ResolvableType context = ResolvableType.forClass(parameter.getContainingClass());
+            // 根 TypeVariable 的上界不是本次实际绑定，沿声明类的参数追到具体类型。
+            while (value instanceof TypeVariable<?> variable) {
+                if (!(variable.getGenericDeclaration() instanceof Class<?> owner)) {
+                    return false;
+                }
+                int index = Arrays.asList(owner.getTypeParameters()).indexOf(variable);
+                ResolvableType resolved = context.as(owner).getGeneric(index);
+                if (resolved == ResolvableType.NONE || resolved.hasUnresolvableGenerics()
+                    || resolved.getType().equals(value)) {
+                    return false;
+                }
+                value = resolved.getType();
+            }
+            return true;
         }
 
         public BiFunction<Class<?>, String, String> createSetterFunction(Function<String, String> settingNameSupplier) {
