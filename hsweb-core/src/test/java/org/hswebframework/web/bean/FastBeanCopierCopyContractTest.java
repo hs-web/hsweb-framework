@@ -119,6 +119,32 @@ public class FastBeanCopierCopyContractTest {
         public T getValue() { return value; }
         public void setValue(T value) { this.value = value; }
     }
+    public record WithoutDefaultRecord(WithoutDefault<String> state) { }
+    public record ReferenceRecord(NonCloneable<String> state) { }
+
+    @Test
+    public void reusesCompatibleGenericComponentsFromBeansAndRecords() {
+        WithoutDefault<String> state = new WithoutDefault<>("point");
+        WithoutDefaultOwner bean = new WithoutDefaultOwner();
+        bean.setState(state);
+        for (Object source : List.of(bean, new WithoutDefaultRecord(state))) {
+            assertSame(state, FastBeanCopier.copy(source, WithoutDefaultRecord.class).state());
+        }
+    }
+
+    @Test
+    public void preservesReadonlyStateAndCyclesWhenCopyingToRecords() {
+        NonCloneable<String> state = new NonCloneable<>("point", 99);
+        state.setNext(state);
+        ReferenceOwner bean = new ReferenceOwner();
+        bean.setState(state);
+        for (Object source : List.of(bean, new ReferenceRecord(state))) {
+            ReferenceRecord target = FastBeanCopier.copy(source, ReferenceRecord.class);
+            assertSame(state, target.state());
+            assertSame(state, target.state().getNext());
+            assertEquals(99, target.state().getCalibration());
+        }
+    }
 
     @Test
     public void reusesCompatibleGenericValuesWithoutRequiringADefaultConstructor() {
