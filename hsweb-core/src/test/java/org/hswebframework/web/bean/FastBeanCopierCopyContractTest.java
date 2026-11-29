@@ -67,6 +67,144 @@ public class FastBeanCopierCopyContractTest {
         public void setValues(TreeMap<Key, Reading> values) { this.values = values; }
     }
 
+    public static class NonCloneable<T> {
+        private T value;
+        private NonCloneable<T> next;
+        private final int calibration;
+        public NonCloneable() { calibration = 17; }
+        public NonCloneable(T value, int calibration) { this.value = value; this.calibration = calibration; }
+        public T getValue() { return value; }
+        public void setValue(T value) { this.value = value; }
+        public NonCloneable<T> getNext() { return next; }
+        public void setNext(NonCloneable<T> next) { this.next = next; }
+        public int getCalibration() { return calibration; }
+    }
+    public static class WithoutDefault<T> extends NonCloneable<T> {
+        public WithoutDefault(T value) { super(value, 99); }
+    }
+    public static class WithoutDefaultOwner {
+        private WithoutDefault<String> state;
+        public WithoutDefault<String> getState() { return state; }
+        public void setState(WithoutDefault<String> state) { this.state = state; }
+    }
+    public static class ReferenceOwner {
+        private NonCloneable<String> state;
+        private List<String> values;
+        private Map<String, String> attributes;
+        public NonCloneable<String> getState() { return state; }
+        public void setState(NonCloneable<String> state) { this.state = state; }
+        public List<String> getValues() { return values; }
+        public void setValues(List<String> values) { this.values = values; }
+        public Map<String, String> getAttributes() { return attributes; }
+        public void setAttributes(Map<String, String> attributes) { this.attributes = attributes; }
+    }
+    public static class RebindingSource {
+        private NonCloneable<Map<String, String>> state;
+        public NonCloneable<Map<String, String>> getState() { return state; }
+        public void setState(NonCloneable<Map<String, String>> state) { this.state = state; }
+    }
+    public static class RebindingTarget {
+        private NonCloneable<Reading> state;
+        public NonCloneable<Reading> getState() { return state; }
+        public void setState(NonCloneable<Reading> state) { this.state = state; }
+    }
+    public static class GenericOwner<T> {
+        private T state;
+        public T getState() { return state; }
+        public void setState(T state) { this.state = state; }
+    }
+    public static class ResolvedOwner<X> extends GenericOwner<WithoutDefault<String>> { }
+    public static class NumericOwner<T extends Number> {
+        private T value;
+        public T getValue() { return value; }
+        public void setValue(T value) { this.value = value; }
+    }
+    public record WithoutDefaultRecord(WithoutDefault<String> state) { }
+    public record ReferenceRecord(NonCloneable<String> state) { }
+
+    @Test
+    public void reusesCompatibleGenericComponentsFromBeansAndRecords() {
+        WithoutDefault<String> state = new WithoutDefault<>("point");
+        WithoutDefaultOwner bean = new WithoutDefaultOwner();
+        bean.setState(state);
+        for (Object source : List.of(bean, new WithoutDefaultRecord(state))) {
+            assertSame(state, FastBeanCopier.copy(source, WithoutDefaultRecord.class).state());
+        }
+    }
+
+    @Test
+    public void preservesReadonlyStateAndCyclesWhenCopyingToRecords() {
+        NonCloneable<String> state = new NonCloneable<>("point", 99);
+        state.setNext(state);
+        ReferenceOwner bean = new ReferenceOwner();
+        bean.setState(state);
+        for (Object source : List.of(bean, new ReferenceRecord(state))) {
+            ReferenceRecord target = FastBeanCopier.copy(source, ReferenceRecord.class);
+            assertSame(state, target.state());
+            assertSame(state, target.state().getNext());
+            assertEquals(99, target.state().getCalibration());
+        }
+    }
+
+    @Test
+    public void reusesCompatibleGenericValuesWithoutRequiringADefaultConstructor() {
+        WithoutDefaultOwner source = new WithoutDefaultOwner();
+        source.setState(new WithoutDefault<>("point"));
+        WithoutDefaultOwner target = FastBeanCopier.copy(source, new WithoutDefaultOwner());
+        assertSame(source.getState(), target.getState());
+    }
+
+    @Test
+    public void preservesCompatibleGenericReferencesAndReadonlyState() {
+        ReferenceOwner source = new ReferenceOwner();
+        source.setState(new NonCloneable<>("point", 99));
+        source.setValues(List.of("point"));
+        source.setAttributes(Map.of("id", "point"));
+        ReferenceOwner target = FastBeanCopier.copy(source, new ReferenceOwner());
+        assertSame(source.getState(), target.getState());
+        assertEquals(99, target.getState().getCalibration());
+        assertSame(source.getValues(), target.getValues());
+        assertSame(source.getAttributes(), target.getAttributes());
+    }
+
+    @Test
+    public void keepsCompatibleCyclicGenericValuesShallow() {
+        ReferenceOwner source = new ReferenceOwner();
+        NonCloneable<String> state = new NonCloneable<>("point", 99);
+        state.setNext(state);
+        source.setState(state);
+        ReferenceOwner target = FastBeanCopier.copy(source, new ReferenceOwner());
+        assertSame(state, target.getState());
+        assertSame(state, target.getState().getNext());
+    }
+
+    @Test
+    public void bindsIncompatibleGenericPropertiesInsteadOfReusingTheReference() {
+        RebindingSource source = new RebindingSource();
+        source.setState(new NonCloneable<>(Map.of("id", "point"), 99));
+        RebindingTarget target = FastBeanCopier.copy(source, new RebindingTarget());
+        assertNotSame(source.getState(), target.getState());
+        assertEquals(new Reading("point"), target.getState().getValue());
+        assertEquals(Map.of("id", "point"), source.getState().getValue());
+    }
+
+    @Test
+    public void resolvesInheritedGenericPropertiesIndependentlyOfOtherTypeVariables() {
+        ResolvedOwner<String> source = new ResolvedOwner<>();
+        source.setState(new WithoutDefault<>("point"));
+        ResolvedOwner<String> target = FastBeanCopier.copy(source, new ResolvedOwner<>());
+        assertSame(source.getState(), target.getState());
+    }
+
+    @Test
+    public void bindsUnresolvedBoundedTypeVariablesInTheCurrentContext() {
+        NumericOwner<Integer> source = new NumericOwner<>();
+        source.setValue(7);
+        NumericOwner<Long> target = FastBeanCopier.DEFAULT_CONVERT.convert(source,
+            ResolvableType.forType(new ParameterizedTypeReference<NumericOwner<Long>>() { }.getType()));
+        assertEquals(Long.valueOf(7), target.getValue());
+    }
+
     @Test
     public void clonesCompatibleReadOnlyGenericValues() {
         Owner source = new Owner();
