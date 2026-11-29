@@ -431,9 +431,11 @@ public final class FastBeanCopier {
             }
             String generic = component.getGenericType() != type ? "$$__type_" + name
                 : getTypeName(type) + ".class,org.hswebframework.web.bean.FastBeanCopier.EMPTY_CLASS_ARRAY";
+            boolean needsGenericConversion = component.getGenericType() != type
+                && ClassProperty.requiresGenericConversion(type, resolvePropertyType(target, name), sourceProperty.genericType);
             code.append("Object $$__value=(Object)(").append(valueExpression).append(");\n\t\t");
             code.append("if($$__value!=null){\n\t\t\t");
-            if (component.getGenericType() != type) {
+            if (needsGenericConversion) {
                 code.append(varName).append("=").append(convertValueCode(type, generic)).append(";\n\t\t");
             } else {
                 code.append("if(").append(directAssignableCode(type, "$$__value")).append("){\n\t\t\t");
@@ -706,8 +708,7 @@ public final class FastBeanCopier {
                 } else {
                     // 已兼容的属性沿用引用/clone；泛型数组和未解析变量仍交给转换上下文。
                     boolean needsGenericConversion = hasGeneric
-                        && (targetType.isArray() || !hasResolvedType(propertyType)
-                            || !hasResolvedType(genericType) || !propertyType.isAssignableFrom(genericType));
+                        && requiresGenericConversion(targetType, propertyType, genericType);
                     boolean useClone = Cloneable.class.isAssignableFrom(targetType) && !needsGenericConversion;
                     if (useClone) {
                         try {
@@ -732,6 +733,11 @@ public final class FastBeanCopier {
 //                }
                 return convertCode.toString();
             };
+        }
+
+        private static boolean requiresGenericConversion(Class<?> type, ResolvableType target, ResolvableType source) {
+            return type.isArray() || !hasResolvedType(target) || !hasResolvedType(source)
+                || !target.isAssignableFrom(source);
         }
 
         private static boolean hasResolvedType(ResolvableType type) {
