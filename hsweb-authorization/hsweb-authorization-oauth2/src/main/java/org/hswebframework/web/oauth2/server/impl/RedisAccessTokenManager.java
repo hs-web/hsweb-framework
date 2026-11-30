@@ -6,22 +6,18 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.token.AuthenticationUserToken;
 import org.hswebframework.web.authorization.token.UserTokenManager;
-import org.hswebframework.web.authorization.token.redis.RedisUserTokenManager;
 import org.hswebframework.web.oauth2.ErrorType;
 import org.hswebframework.web.oauth2.OAuth2Exception;
 import org.hswebframework.web.oauth2.server.AccessToken;
 import org.hswebframework.web.oauth2.server.AccessTokenManager;
-import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
 import org.springframework.data.redis.core.ReactiveRedisOperations;
-import org.springframework.data.redis.core.ReactiveRedisTemplate;
-import org.springframework.data.redis.serializer.RedisSerializationContext;
-import org.springframework.data.redis.serializer.RedisSerializer;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.UUID;
 
+/** Uses an externally managed UserTokenManager for user sessions. */
 public class RedisAccessTokenManager implements AccessTokenManager {
 
     private final ReactiveRedisOperations<String, RedisAccessToken> tokenRedis;
@@ -40,19 +36,6 @@ public class RedisAccessTokenManager implements AccessTokenManager {
                                    UserTokenManager userTokenManager) {
         this.tokenRedis = tokenRedis;
         this.userTokenManager = userTokenManager;
-    }
-
-    @SuppressWarnings("all")
-    public RedisAccessTokenManager(ReactiveRedisConnectionFactory connectionFactory) {
-        ReactiveRedisTemplate redis = new ReactiveRedisTemplate<>(connectionFactory, RedisSerializationContext
-                .newSerializationContext()
-                .key((RedisSerializer) RedisSerializer.string())
-                .value(RedisSerializer.java())
-                .hashKey(RedisSerializer.string())
-                .hashValue(RedisSerializer.java())
-                .build());
-        this.tokenRedis = redis;
-        this.userTokenManager = new RedisUserTokenManager(redis);
     }
 
 
