@@ -22,11 +22,13 @@ import reactor.core.publisher.Mono;
 import java.time.Duration;
 import java.util.UUID;
 
-public class RedisAccessTokenManager implements AccessTokenManager {
+public class RedisAccessTokenManager implements AccessTokenManager, AutoCloseable {
 
     private final ReactiveRedisOperations<String, RedisAccessToken> tokenRedis;
 
     private final UserTokenManager userTokenManager;
+
+    private final RedisUserTokenManager ownedUserTokenManager;
 
     @Getter
     @Setter
@@ -40,6 +42,7 @@ public class RedisAccessTokenManager implements AccessTokenManager {
                                    UserTokenManager userTokenManager) {
         this.tokenRedis = tokenRedis;
         this.userTokenManager = userTokenManager;
+        this.ownedUserTokenManager = null;
     }
 
     @SuppressWarnings("all")
@@ -52,7 +55,16 @@ public class RedisAccessTokenManager implements AccessTokenManager {
                 .hashValue(RedisSerializer.java())
                 .build());
         this.tokenRedis = redis;
-        this.userTokenManager = new RedisUserTokenManager(redis);
+        this.ownedUserTokenManager = new RedisUserTokenManager(redis);
+        this.userTokenManager = ownedUserTokenManager;
+    }
+
+    /** Close only the manager created by the connection-factory constructor, never an injected shared manager. */
+    @Override
+    public void close() {
+        if (ownedUserTokenManager != null) {
+            ownedUserTokenManager.close();
+        }
     }
 
 

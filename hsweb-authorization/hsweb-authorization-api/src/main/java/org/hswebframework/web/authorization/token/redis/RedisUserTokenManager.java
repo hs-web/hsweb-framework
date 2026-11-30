@@ -2,6 +2,7 @@ package org.hswebframework.web.authorization.token.redis;
 
 import lombok.Getter;
 import lombok.Setter;
+import lombok.extern.slf4j.Slf4j;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.exception.AccessDenyException;
 import org.hswebframework.web.authorization.token.*;
@@ -13,21 +14,48 @@ import org.hswebframework.web.event.AsyncEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
 import org.springframework.data.redis.core.*;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.data.redis.serializer.RedisSerializationContext;
 import org.springframework.data.redis.serializer.RedisSerializer;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
-public class RedisUserTokenManager implements UserTokenManager {
+/** Redis Token storage with an eventually consistent user index; close owned subscriptions on shutdown. */
+@Slf4j
+public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
+
+    private static final String USER_KEY_PREFIX = "user-token-user:";
+
+    private static final int TOKEN_CONCURRENCY = 16;
+
+    private static final ScanOptions TOKEN_SCAN_OPTIONS = ScanOptions.scanOptions().count(256).build();
+
+    // Guard the issuance snapshot; a delayed touch must not overwrite a reissued token.
+    private static final RedisScript<Long> TOUCH_SCRIPT = RedisScript.of(
+        "if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] " +
+        "or redis.call('HGET', KEYS[1], ARGV[3]) ~= ARGV[4] " +
+        "or redis.call('HGET', KEYS[1], ARGV[5]) ~= ARGV[6] " +
+        "or redis.call('HGET', KEYS[1], ARGV[7]) ~= ARGV[8] then return 0 end " +
+        "redis.call('HSET', KEYS[1], ARGV[9], ARGV[10]) " +
+        "return redis.call('PEXPIRE', KEYS[1], ARGV[11])", Long.class);
+
+    private final Disposable.Composite subscriptions = Disposables.composite();
 
     private final ReactiveRedisOperations<Object, Object> operations;
 
@@ -44,23 +72,20 @@ public class RedisUserTokenManager implements UserTokenManager {
         this.operations = operations;
         this.userTokenStore = operations.opsForHash();
         this.userTokenMapping = operations.opsForSet();
-        this.operations
+        subscriptions.add(this.operations
             .listenToChannel("_user_token_removed")
-            .subscribe(msg -> localCache.remove(String.valueOf(msg.getMessage())));
+            .subscribe(msg -> localCache.remove(String.valueOf(msg.getMessage())),
+                       error -> log.warn("User token invalidation subscription failed: {}", error.getClass().getSimpleName())));
 
-        Flux.<UserToken>create(sink -> this.touchSink = sink)
+        subscriptions.add(Flux.<UserToken>create(sink -> this.touchSink = sink)
             .buffer(Flux.interval(Duration.ofSeconds(10)), HashSet::new)
             .flatMap(list -> Flux
                 .fromIterable(list)
-                .flatMap(token -> {
-                    String key = getTokenRedisKey(token.getToken());
-                    return Mono
-                        .zip(this.userTokenStore.put(key, "lastRequestTime", token.getLastRequestTime()),
-                             this.operations.expire(key, Duration.ofMillis(token.getMaxInactiveInterval())))
-                        .then();
-                })
-                .onErrorResume(err -> Mono.empty()))
-            .subscribe();
+                .flatMap(token -> touchToken(token).onErrorResume(error -> {
+                    log.warn("User token touch failed: {}", error.getClass().getSimpleName());
+                    return Mono.empty();
+                }), TOKEN_CONCURRENCY))
+            .subscribe());
 
     }
 
@@ -98,7 +123,7 @@ public class RedisUserTokenManager implements UserTokenManager {
     }
 
     private String getUserRedisKey(String key) {
-        return "user-token-user:".concat(key);
+        return USER_KEY_PREFIX.concat(key);
     }
 
     @Override
@@ -120,12 +145,10 @@ public class RedisUserTokenManager implements UserTokenManager {
     public Flux<UserToken> getByUserId(String userId) {
         String redisKey = getUserRedisKey(userId);
         return userTokenMapping
-            .members(redisKey)
+            .scan(redisKey, TOKEN_SCAN_OPTIONS)
             .map(String::valueOf)
             .flatMap(token -> getByToken(token)
-                .switchIfEmpty(Mono.defer(() -> userTokenMapping
-                    .remove(redisKey, token)
-                    .then(Mono.empty()))));
+                .filter(userToken -> userId.equals(userToken.getUserId())), TOKEN_CONCURRENCY);
     }
 
     @Override
@@ -245,13 +268,13 @@ public class RedisUserTokenManager implements UserTokenManager {
             return this
                 .publishEvent(event)
                 .then(Mono.defer(() -> {
-                    map.put("maxInactiveInterval", event.getExpires());
-                    if (event.getExpires() > 0) {
-                        return userTokenStore
-                            .putAll(key, map)
-                            .then(operations.expire(key, Duration.ofMillis(event.getExpires())));
-                    }
-                    return userTokenStore.putAll(key, map);
+                    long effectiveExpires = event.getExpires();
+                    userToken.setMaxInactiveInterval(effectiveExpires);
+                    map.put("maxInactiveInterval", effectiveExpires);
+                    return userTokenStore.putAll(key, map)
+                        .then(effectiveExpires > 0
+                            ? operations.expire(key, Duration.ofMillis(effectiveExpires))
+                            : operations.persist(key));
                 }))
                 .then(userTokenMapping.add(getUserRedisKey(userId), token))
                 .thenReturn(userToken);
@@ -347,22 +370,74 @@ public class RedisUserTokenManager implements UserTokenManager {
 
     @Override
     public Mono<Void> checkExpiredToken() {
-
-        return operations
-            .scan(ScanOptions.scanOptions().match("*user-token-user:*").build())
-            .map(String::valueOf)
-            .flatMap(key -> userTokenMapping
-                .members(key)
+        return Mono.defer(() -> {
+            long started = System.nanoTime();
+            AtomicLong checked = new AtomicLong();
+            AtomicLong removed = new AtomicLong();
+            return operations
+                .scan(ScanOptions.scanOptions().match("*" + USER_KEY_PREFIX + "*").count(256).build())
                 .map(String::valueOf)
-                .flatMap(token -> operations
-                    .hasKey(getTokenRedisKey(token))
-                    .flatMap(exists -> {
-                        if (!exists) {
-                            return userTokenMapping.remove(key, token);
-                        }
-                        return Mono.empty();
-                    })))
-            .then();
+                // Serial user scans keep the total number of in-flight member checks bounded.
+                .concatMap(key -> {
+                    String userId = key.substring(key.indexOf(USER_KEY_PREFIX) + USER_KEY_PREFIX.length());
+                    return userTokenMapping
+                        .scan(key, TOKEN_SCAN_OPTIONS)
+                        .map(String::valueOf)
+                        .flatMap(token -> {
+                            checked.incrementAndGet();
+                            return tokenBelongsTo(token, userId)
+                                .flatMap(valid -> valid ? Mono.just(0L) : removeInvalidMapping(key, userId, token))
+                                .doOnNext(removed::addAndGet);
+                        }, TOKEN_CONCURRENCY);
+                }, 1)
+                .then()
+                .doOnSuccess(ignore -> log.debug("User token index checked: members={}, removed={}, durationMs={}",
+                                                checked.get(), removed.get(), (System.nanoTime() - started) / 1_000_000));
+        });
+    }
+
+    private Mono<Boolean> tokenBelongsTo(String token, String userId) {
+        return userTokenStore
+            .multiGet(getTokenRedisKey(token), Arrays.asList("token", "userId"))
+            .map(values -> token.equals(values.get(0)) && userId.equals(values.get(1)));
+    }
+
+    private Mono<Long> removeInvalidMapping(String key, String userId, String token) {
+        return userTokenMapping.remove(key, token)
+            // A concurrent sign-in can recreate this token between the first read and SREM.
+            .flatMap(removed -> tokenBelongsTo(token, userId)
+                .flatMap(valid -> valid
+                    ? userTokenMapping.add(key, token).thenReturn(0L)
+                    : Mono.just(removed)));
+    }
+
+    Mono<Void> touchToken(UserToken token) {
+        if (token.getMaxInactiveInterval() <= 0) {
+            return Mono.empty();
+        }
+        RedisSerializationContext<Object, Object> serialization = operations.getSerializationContext();
+        // Hash arguments retain the template codecs; only PEXPIRE's TTL uses plain-text milliseconds.
+        return operations.execute(TOUCH_SCRIPT,
+                                  Collections.singletonList(getTokenRedisKey(token.getToken())),
+                                  Arrays.asList(serialization.getHashKeySerializationPair().write("token"),
+                                                serialization.getHashValueSerializationPair().write(token.getToken()),
+                                                serialization.getHashKeySerializationPair().write("userId"),
+                                                serialization.getHashValueSerializationPair().write(token.getUserId()),
+                                                serialization.getHashKeySerializationPair().write("signInTime"),
+                                                serialization.getHashValueSerializationPair().write(token.getSignInTime()),
+                                                serialization.getHashKeySerializationPair().write("maxInactiveInterval"),
+                                                serialization.getHashValueSerializationPair().write(token.getMaxInactiveInterval()),
+                                                serialization.getHashKeySerializationPair().write("lastRequestTime"),
+                                                serialization.getHashValueSerializationPair().write(token.getLastRequestTime()),
+                                                ByteBuffer.wrap(Long.toString(token.getMaxInactiveInterval()).getBytes(StandardCharsets.US_ASCII))),
+                                  value -> (ByteBuffer) value,
+                                  buffer -> Long.parseLong(StandardCharsets.US_ASCII.decode(buffer).toString()))
+                         .then();
+    }
+
+    @Override
+    public void close() {
+        subscriptions.dispose();
     }
 
     private Mono<Void> notifyTokenRemoved(String token) {

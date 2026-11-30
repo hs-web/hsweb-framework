@@ -5,3 +5,18 @@
 1. [hsweb-authorization-api](hsweb-authorization-api):权限控制API
 3. [hsweb-authorization-basic](hsweb-authorization-basic):权限控制基础实现
 
+## Redis 用户令牌索引
+
+`RedisUserTokenManager` 使用带独立 TTL 的 `user-token:{token}` Hash 保存令牌，
+`user-token-user:{userId}` Set 是最终一致的用户索引，不能作为令牌有效性的唯一依据。
+永久令牌和仍存在的锁定、下线记录继续保留索引；整个 Set 不使用单个令牌的 TTL。
+
+按用户查询采用游标扫描，只返回当前归属的令牌，不在读取链路删除或补回索引，避免读取短路取消截断索引维护。
+宿主应周期调用 `checkExpiredToken()` 回收自然过期、
+缺少必要字段或归属错误的索引；该方法不依赖本地缓存、不直接删除令牌 Hash，也不发布主动退出事件。
+扫描允许重复，清理可重试；并发签发与索引维护不构成跨 key 事务。
+
+批量续期在同一 Hash 上原子校验身份、签发时间和闲置超时快照，再更新访问时间、TTL；
+延迟续期既不重建已删除的记录，也不覆盖同 Token 重签后的新会话。签发事件调整有效期时，
+返回对象、本地缓存和 Redis 使用一致的闲置超时；重签为永久 Token 时移除旧 TTL。
+该管理器拥有的后台订阅由 `close()` 取消，Redis 连接由宿主管理；手动创建的实例也应在停止时关闭。

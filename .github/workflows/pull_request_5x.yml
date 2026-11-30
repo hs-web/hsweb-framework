@@ -34,4 +34,4 @@ jobs:
         key: ${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
     - name: Build changed modules with Maven
       # The Maven cache may contain a snapshot published before an upstream API change.
-      run: ./mvnw -U test -q -pl "$(./changes.sh)" -am
+      run: ./mvnw -U test -q -Dtest.redis.port=6379 -pl "$(./changes.sh)" -am
