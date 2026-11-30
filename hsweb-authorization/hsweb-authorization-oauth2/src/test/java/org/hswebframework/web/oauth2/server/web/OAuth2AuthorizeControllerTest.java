@@ -28,6 +28,8 @@ import reactor.test.StepVerifier;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
@@ -36,6 +38,7 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 public class OAuth2AuthorizeControllerTest {
 
@@ -58,7 +61,7 @@ public class OAuth2AuthorizeControllerTest {
     }
 
     @Test
-    public void shouldClearCredentialsOnEveryAuthenticationTermination() {
+    public void shouldClearCredentialsOnEveryAuthenticationTermination() throws InterruptedException {
         AtomicReference<OAuth2ClientAuthenticationRequest> completedRequest = new AtomicReference<>();
         OAuth2AuthorizeController completedController = controller(request -> {
             assertEquals("secret", new String(clientSecret(request)));
@@ -75,18 +78,22 @@ public class OAuth2AuthorizeControllerTest {
 
         RuntimeException asyncError = new RuntimeException("async authentication failed");
         AtomicReference<OAuth2ClientAuthenticationRequest> asyncRequest = new AtomicReference<>();
+        CountDownLatch asyncAuthenticationFinished = new CountDownLatch(1);
         OAuth2AuthorizeController asyncController = controller(request -> {
             asyncRequest.set(request);
             return Mono
                 .delay(Duration.ofMillis(1))
                 .flatMap(ignore -> {
                     assertEquals("secret", new String(clientSecret(request)));
-                    return Mono.error(asyncError);
-                });
+                    return Mono.<OAuth2ClientAuthentication>error(asyncError);
+                })
+                // Source finalization follows the controller's downstream doFinally cleanup.
+                .doFinally(ignore -> asyncAuthenticationFinished.countDown());
         });
         StepVerifier
             .create(requestClientCredentialToken(asyncController))
             .verifyErrorSatisfies(error -> assertSame(asyncError, error));
+        assertTrue(asyncAuthenticationFinished.await(5, TimeUnit.SECONDS));
         awaitCredentialsCleared(asyncRequest.get());
 
         AtomicReference<OAuth2ClientAuthenticationRequest> cancelledRequest = new AtomicReference<>();
