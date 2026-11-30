@@ -2,9 +2,13 @@ package org.hswebframework.web.oauth2.server.impl;
 
 import org.hswebframework.web.authorization.simple.SimpleAuthentication;
 import org.hswebframework.web.authorization.simple.SimpleUser;
+import org.hswebframework.web.authorization.token.redis.RedisUserTokenManager;
 import org.hswebframework.web.oauth2.server.RedisHelper;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
+import org.springframework.data.redis.core.ReactiveRedisOperations;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -14,10 +18,23 @@ import static org.junit.Assert.*;
 @Ignore
 public class RedisAccessTokenManagerTest {
 
+    private RedisUserTokenManager userTokenManager;
+    private RedisAccessTokenManager tokenManager;
+
+    @Before
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public void prepare() {
+        userTokenManager = new RedisUserTokenManager(RedisHelper.redis);
+        tokenManager = new RedisAccessTokenManager((ReactiveRedisOperations) RedisHelper.redis, userTokenManager);
+    }
+
+    @After
+    public void cleanup() {
+        userTokenManager.close();
+    }
+
     @Test
     public void testCreateAccessToken() {
-        RedisAccessTokenManager tokenManager = new RedisAccessTokenManager(RedisHelper.factory);
-
         SimpleAuthentication authentication = new SimpleAuthentication();
         authentication.setUser(SimpleUser.builder()
                                          .id("test")
@@ -32,8 +49,6 @@ public class RedisAccessTokenManagerTest {
 
     @Test
     public void testRefreshToken() {
-        RedisAccessTokenManager tokenManager = new RedisAccessTokenManager(RedisHelper.factory);
-
         SimpleAuthentication authentication = new SimpleAuthentication();
         authentication.setUser(SimpleUser.builder().id("test").build());
         tokenManager
@@ -49,8 +64,6 @@ public class RedisAccessTokenManagerTest {
 
     @Test
     public void testCreateSingletonAccessToken() {
-        RedisAccessTokenManager tokenManager = new RedisAccessTokenManager(RedisHelper.factory);
-
         SimpleAuthentication authentication = new SimpleAuthentication();
         authentication.setUser(SimpleUser.builder()
                                          .id("test")

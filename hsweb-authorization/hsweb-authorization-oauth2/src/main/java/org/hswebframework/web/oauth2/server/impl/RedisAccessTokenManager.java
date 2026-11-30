@@ -6,29 +6,23 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.hswebframework.web.authorization.Authentication;
 import org.hswebframework.web.authorization.token.AuthenticationUserToken;
 import org.hswebframework.web.authorization.token.UserTokenManager;
-import org.hswebframework.web.authorization.token.redis.RedisUserTokenManager;
 import org.hswebframework.web.oauth2.ErrorType;
 import org.hswebframework.web.oauth2.OAuth2Exception;
 import org.hswebframework.web.oauth2.server.AccessToken;
 import org.hswebframework.web.oauth2.server.AccessTokenManager;
-import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
 import org.springframework.data.redis.core.ReactiveRedisOperations;
-import org.springframework.data.redis.core.ReactiveRedisTemplate;
-import org.springframework.data.redis.serializer.RedisSerializationContext;
-import org.springframework.data.redis.serializer.RedisSerializer;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.UUID;
 
-public class RedisAccessTokenManager implements AccessTokenManager, AutoCloseable {
+/** Uses an externally managed UserTokenManager for user sessions. */
+public class RedisAccessTokenManager implements AccessTokenManager {
 
     private final ReactiveRedisOperations<String, RedisAccessToken> tokenRedis;
 
     private final UserTokenManager userTokenManager;
-
-    private final RedisUserTokenManager ownedUserTokenManager;
 
     @Getter
     @Setter
@@ -42,29 +36,6 @@ public class RedisAccessTokenManager implements AccessTokenManager, AutoCloseabl
                                    UserTokenManager userTokenManager) {
         this.tokenRedis = tokenRedis;
         this.userTokenManager = userTokenManager;
-        this.ownedUserTokenManager = null;
-    }
-
-    @SuppressWarnings("all")
-    public RedisAccessTokenManager(ReactiveRedisConnectionFactory connectionFactory) {
-        ReactiveRedisTemplate redis = new ReactiveRedisTemplate<>(connectionFactory, RedisSerializationContext
-                .newSerializationContext()
-                .key((RedisSerializer) RedisSerializer.string())
-                .value(RedisSerializer.java())
-                .hashKey(RedisSerializer.string())
-                .hashValue(RedisSerializer.java())
-                .build());
-        this.tokenRedis = redis;
-        this.ownedUserTokenManager = new RedisUserTokenManager(redis);
-        this.userTokenManager = ownedUserTokenManager;
-    }
-
-    /** Close only the manager created by the connection-factory constructor, never an injected shared manager. */
-    @Override
-    public void close() {
-        if (ownedUserTokenManager != null) {
-            ownedUserTokenManager.close();
-        }
     }
 
 

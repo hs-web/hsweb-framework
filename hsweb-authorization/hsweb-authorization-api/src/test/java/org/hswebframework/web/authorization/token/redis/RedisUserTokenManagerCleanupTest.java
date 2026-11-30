@@ -3,6 +3,7 @@ package org.hswebframework.web.authorization.token.redis;
 import io.lettuce.core.resource.DefaultClientResources;
 import org.hswebframework.web.authorization.token.TokenState;
 import org.hswebframework.web.authorization.token.UserToken;
+import org.hswebframework.web.authorization.token.UserTokenManager;
 import org.hswebframework.web.authorization.token.AuthenticationUserToken;
 import org.hswebframework.web.authorization.token.UserTokenBeforeCreateEvent;
 import org.hswebframework.web.authorization.simple.SimpleAuthentication;
@@ -11,6 +12,7 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
@@ -414,14 +416,19 @@ public class RedisUserTokenManagerCleanupTest {
     }
 
     @Test
-    public void closeCancelsOwnedChannelSubscription() {
+    public void containerCloseCancelsOwnedChannelSubscription() {
         AtomicBoolean cancelled = new AtomicBoolean();
         ReactiveRedisOperations<Object, Object> operations = proxy(ReactiveRedisOperations.class, (method, args) -> {
             if ("listenToChannel".equals(method.getName())) return Flux.never().doOnCancel(() -> cancelled.set(true));
             return invoke(redis, method, args);
         });
         RedisUserTokenManager manager = manager(operations);
-        manager.close();
+        try (GenericApplicationContext context = new GenericApplicationContext()) {
+            context.registerBean(UserTokenManager.class, () -> manager);
+            context.refresh();
+            assertFalse(cancelled.get());
+        }
+        assertTrue(cancelled.get());
         manager.close();
         assertTrue(cancelled.get());
     }

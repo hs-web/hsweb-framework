@@ -20,3 +20,13 @@
 延迟续期既不重建已删除的记录，也不覆盖同 Token 重签后的新会话。签发事件调整有效期时，
 返回对象、本地缓存和 Redis 使用一致的闲置超时；重签为永久 Token 时移除旧 TTL。
 该管理器拥有的后台订阅由 `close()` 取消，Redis 连接由宿主管理；手动创建的实例也应在停止时关闭。
+
+## OAuth2 令牌管理器装配
+
+`RedisAccessTokenManager` 通过 `(ReactiveRedisOperations<String, RedisAccessToken>, UserTokenManager)`
+显式注入依赖，用户会话操作复用应用配置的 `UserTokenManager`，其创建、配置和销毁由宿主负责。
+默认 Spring 自动装配已复用该 Bean；OAuth2 不创建或关闭用户令牌管理器。
+
+原 `RedisAccessTokenManager(ReactiveRedisConnectionFactory)` 构造器已移除，依赖它的调用方须迁移到双参数构造器。
+手动装配时，显式创建 Redis operations 和 `UserTokenManager`，并在宿主停止时关闭自己创建的
+`RedisUserTokenManager`；容器装配时由容器销毁共享 Bean。
