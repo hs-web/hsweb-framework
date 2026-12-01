@@ -73,7 +73,7 @@ public class RedisReactiveCache<E> extends AbstractReactiveCache<E> {
                 .then(localCache.evictAll(key))
                 .flatMap(nil -> Flux
                         .fromIterable(key)
-                        .flatMap(k -> operations.convertAndSend(topicName, key))
+                        .flatMap(k -> operations.convertAndSend(topicName, k))
                         .then())
                 .onErrorResume(err -> this.handleError(err));
     }
