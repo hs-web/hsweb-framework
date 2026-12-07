@@ -38,7 +38,7 @@ public class I18nConfiguration {
             if (StringUtils.hasText(path) && (path.endsWith(".properties") || path.endsWith(".xml"))) {
                 path = path.substring(path.lastIndexOf("i18n"));
                 String[] split = path.split("[/|\\\\]");
-                String name = split[split.length - 1];
+                String name = StringUtils.stripFilenameExtension(split[split.length - 1]);
                 name = name.contains("_") ? name.substring(0, name.indexOf("_")) : name;
                 split[split.length - 1] = name;
                 log.info("register i18n message resource {} -> {}", path, name);
