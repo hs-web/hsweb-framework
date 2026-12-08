@@ -1056,7 +1056,7 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
                 query.setFrom(select.table.metadata.getName());
                 query.setFromAlias(select.table.alias);
             }
-            query.setContext(param.getContext());
+            query.setContext(param.copyContext());
             SqlFragments fragments = termsBuilder.createTermFragments(query, param.getTerms());
 
             if (fragments.isNotEmpty() || StringUtils.hasText(where)) {

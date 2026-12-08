@@ -42,6 +42,24 @@ public class QueryAnalyzerStrictContextTest {
     }
 
     @Test
+    public void logicalStrictModeSurvivesContextReplacementWithoutChangingTheInput() {
+        var database = new RDBDatabaseMetadata(Dialect.H2);
+        var schema = new RDBSchemaMetadata("PUBLIC"); database.addSchema(schema); database.setCurrentSchema(schema);
+        table(schema, "source");
+        var analyzer = new DefaultQueryHelper(DefaultDatabaseOperator.of(database)).analysis("select id from source");
+        var query = QueryParamEntity.newQuery().and("id", "unsupported", "value").getParam();
+        query.setStrictTerm(true);
+        Map<String, Object> context = Map.of("owner", "scope"); query.setContext(context);
+        assertTrue(query.isStrictTerm());
+        assertThrows(UnsupportedOperationException.class, () -> analyzer.refactor(query));
+        assertSame(context, query.getContext());
+        assertFalse(context.containsKey(QueryOperatorParameter.STRICT_TERM_KEY));
+        query.setContext(Map.of(QueryOperatorParameter.STRICT_TERM_KEY, false));
+        assertFalse(query.isStrictTerm());
+        assertEquals(0, analyzer.refactor(query).getParameters().length);
+    }
+
+    @Test
     public void strictModeRejectsUnsupportedRootOperationsAndKeepsLegacyTermsWorking() {
         var database = new RDBDatabaseMetadata(Dialect.H2);
         var schema = new RDBSchemaMetadata("PUBLIC"); database.addSchema(schema); database.setCurrentSchema(schema);
