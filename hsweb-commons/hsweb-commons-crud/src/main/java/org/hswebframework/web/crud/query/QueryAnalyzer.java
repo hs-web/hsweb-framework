@@ -31,6 +31,7 @@ public interface QueryAnalyzer {
 
     /**
      * 基于{@link QueryParamEntity}动态条件来重构SQL,将根据动态条件添加where条件,排序等操作.
+     * 查询构建上下文按本次调用传入条件扩展，严格模式不支持的操作报错；未开启时保留原行为。
      *
      * @param entity 查询条件
      * @param args   原始SQL中的预编译参数
