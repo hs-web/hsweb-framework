@@ -18,6 +18,7 @@ import org.hswebframework.ezorm.rdb.metadata.RDBViewMetadata;
 import org.hswebframework.ezorm.rdb.metadata.TableOrViewMetadata;
 import org.hswebframework.ezorm.rdb.metadata.dialect.Dialect;
 import org.hswebframework.ezorm.rdb.operator.DatabaseOperator;
+import org.hswebframework.ezorm.rdb.operator.dml.query.QueryOperatorParameter;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.*;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.function.FunctionFragmentBuilder;
 import org.hswebframework.web.api.crud.entity.QueryParamEntity;
@@ -649,45 +650,22 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
         this.injector = injector;
     }
 
-    static class QueryAnalyzerTermsFragmentBuilder extends AbstractTermsFragmentBuilder<QueryAnalyzerImpl> {
+    private class QueryAnalyzerTermsFragmentBuilder extends AbstractTermsFragmentBuilder<QueryOperatorParameter> {
 
         @Override
-        public SqlFragments createTermFragments(QueryAnalyzerImpl parameter, List<Term> terms) {
+        public SqlFragments createTermFragments(QueryOperatorParameter parameter, List<Term> terms) {
             return super.createTermFragments(parameter, terms);
         }
 
         @Override
-        public SqlFragments createTermFragments(QueryAnalyzerImpl impl, Term term) {
+        public SqlFragments createTermFragments(QueryOperatorParameter parameter, Term term) {
+            QueryAnalyzerImpl impl = QueryAnalyzerImpl.this;
             Dialect dialect = impl.database.getMetadata().getDialect();
 
             Table table = impl.select.table;
             String column = term.getColumn();
 
             Column col = impl.findColumn(column).orElse(null);
-//
-//            if (col == null) {
-//                if (column.contains(".")) {
-//                    String[] split = column.split("\\.");
-//                    if (split.length == 2) {
-//                        QueryAnalyzer.Join join = impl.joins.get(split[0]);
-//                        if (null != join) {
-//                            table = join.table;
-//                            column = split[1];
-//                        } else {
-//                            throw new IllegalArgumentException("undefined column [" + column + "]");
-//                        }
-//                    }
-//                }
-//                RDBColumnMetadata columnMetadata = table
-//                    .getMetadata()
-//                    .getColumn(column)
-//                    .orElse(null);
-//                if (columnMetadata != null) {
-//                    col = new Column(column, column, table.alias, columnMetadata);
-//                } else {
-//                    throw new IllegalArgumentException("undefined column [" + column + "]");
-//                }
-//            }
             if (col == null) {
                 throw new IllegalArgumentException("undefined column [" + column + "]");
             }
@@ -715,15 +693,18 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
                 colName,
                 col.metadata != null && !col.metadata.realNameDetected());
 
-            return metadata
-                .findFeature(createFeatureId(term.getTermType()))
-                .map(feature -> feature.createFragments(
-                    fullName, col.metadata, term))
-                .orElse(EmptySqlFragments.INSTANCE);
+            var feature = metadata.findFeature(createFeatureId(term.getTermType()));
+            if (feature.isPresent()) {
+                return feature.get().createFragments(fullName, col.metadata, term, parameter);
+            }
+            if (parameter.isStrictTerm()) {
+                throw new UnsupportedOperationException("Unsupported term " + term.getTermType() + " for column " + column);
+            }
+            return EmptySqlFragments.INSTANCE;
         }
     }
 
-    static QueryAnalyzerTermsFragmentBuilder TERMS_BUILDER = new QueryAnalyzerTermsFragmentBuilder();
+    private final QueryAnalyzerTermsFragmentBuilder termsBuilder = new QueryAnalyzerTermsFragmentBuilder();
 
     class SimpleQueryRefactor implements QueryRefactor, SelectVisitor {
         private String prefix = "";
@@ -1070,7 +1051,13 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
         }
 
         private void appendWhere(AppendableSqlFragments sql, QueryParamEntity param) {
-            SqlFragments fragments = TERMS_BUILDER.createTermFragments(QueryAnalyzerImpl.this, param.getTerms());
+            QueryOperatorParameter query = new QueryOperatorParameter();
+            if (select.table != null) {
+                query.setFrom(select.table.metadata.getName());
+                query.setFromAlias(select.table.alias);
+            }
+            query.setContext(param.copyContext());
+            SqlFragments fragments = termsBuilder.createTermFragments(query, param.getTerms());
 
             if (fragments.isNotEmpty() || StringUtils.hasText(where)) {
                 sql.add(SqlFragments.WHERE);
