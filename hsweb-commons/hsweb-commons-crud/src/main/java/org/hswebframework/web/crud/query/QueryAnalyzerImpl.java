@@ -650,12 +650,7 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
         this.injector = injector;
     }
 
-    static class QueryAnalyzerTermsFragmentBuilder extends AbstractTermsFragmentBuilder<QueryOperatorParameter> {
-        private final QueryAnalyzerImpl analyzer;
-
-        QueryAnalyzerTermsFragmentBuilder(QueryAnalyzerImpl analyzer) {
-            this.analyzer = analyzer;
-        }
+    private class QueryAnalyzerTermsFragmentBuilder extends AbstractTermsFragmentBuilder<QueryOperatorParameter> {
 
         @Override
         public SqlFragments createTermFragments(QueryOperatorParameter parameter, List<Term> terms) {
@@ -664,37 +659,13 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
 
         @Override
         public SqlFragments createTermFragments(QueryOperatorParameter parameter, Term term) {
-            QueryAnalyzerImpl impl = analyzer;
+            QueryAnalyzerImpl impl = QueryAnalyzerImpl.this;
             Dialect dialect = impl.database.getMetadata().getDialect();
 
             Table table = impl.select.table;
             String column = term.getColumn();
 
             Column col = impl.findColumn(column).orElse(null);
-//
-//            if (col == null) {
-//                if (column.contains(".")) {
-//                    String[] split = column.split("\\.");
-//                    if (split.length == 2) {
-//                        QueryAnalyzer.Join join = impl.joins.get(split[0]);
-//                        if (null != join) {
-//                            table = join.table;
-//                            column = split[1];
-//                        } else {
-//                            throw new IllegalArgumentException("undefined column [" + column + "]");
-//                        }
-//                    }
-//                }
-//                RDBColumnMetadata columnMetadata = table
-//                    .getMetadata()
-//                    .getColumn(column)
-//                    .orElse(null);
-//                if (columnMetadata != null) {
-//                    col = new Column(column, column, table.alias, columnMetadata);
-//                } else {
-//                    throw new IllegalArgumentException("undefined column [" + column + "]");
-//                }
-//            }
             if (col == null) {
                 throw new IllegalArgumentException("undefined column [" + column + "]");
             }
@@ -733,7 +704,7 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
         }
     }
 
-    private final QueryAnalyzerTermsFragmentBuilder termsBuilder = new QueryAnalyzerTermsFragmentBuilder(this);
+    private final QueryAnalyzerTermsFragmentBuilder termsBuilder = new QueryAnalyzerTermsFragmentBuilder();
 
     class SimpleQueryRefactor implements QueryRefactor, SelectVisitor {
         private String prefix = "";
