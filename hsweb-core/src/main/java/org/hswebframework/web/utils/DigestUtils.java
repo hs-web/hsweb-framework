@@ -46,7 +46,7 @@ public class DigestUtils {
     }
 
     public static String sha256Hex(Consumer<MessageDigest> digestHandler) {
-        return digestHex(sha1, digestHandler);
+        return digestHex(sha256, digestHandler);
     }
 
     public static byte[] md5(byte[] data) {
