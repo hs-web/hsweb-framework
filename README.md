@@ -140,6 +140,8 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 `NativeSql` 更新事件默认使用 `JSqlParserSqlExpressionInvoker`。按 SQL 模板缓存编译结果，每行使用当前映射、旧值和本次参数求值。支持两种 CASE、普通比较、AND / OR / NOT、IS NULL、基础算术、COALESCE、IFNULL、NULLIF、ABS、ROUND、CEIL、FLOOR 及常用字符串函数。只求值命中的分支。求值成功的 NULL 清空事件字段，缺少参数、无法识别的列或不支持的表达式保留旧值。prepare 不会改写原生表达式及其预期值。
 
+默认求值器按本模块声明的 JSqlParser 4.6 编译，应用覆盖到不兼容的主版本可能出现链接错误。支持 `%` 和 `MOD` 取余，`REPLACE` 的查找串为空时保留输入。除数为零或无法跨数据库确定的整数除法结果保留旧值。兼容旧 SpEL 子类覆盖的 `invoke` 方法。
+
 自定义 `SqlExpressionInvoker` Bean 优先。仅使用原有 `invoke` 时返回 null 表示无法推算。依赖旧 SpEL 语法的应用可以显式提供 `SpelSqlExpressionInvoker` Bean。默认求值器不会将未识别的 SQL 交给 SpEL 执行。事件值是按写前数据推算的预期值，不能代替依赖数据库排序规则、精度、时区或并发状态的实际结果。明确清空字段使用 `setNull`。
 
 普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。

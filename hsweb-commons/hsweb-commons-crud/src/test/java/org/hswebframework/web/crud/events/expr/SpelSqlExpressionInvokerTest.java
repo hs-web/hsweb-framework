@@ -15,6 +15,25 @@ public class SpelSqlExpressionInvokerTest {
 
 
     @Test
+    public void legacyInvokeOverrideCanHandleOrDelegateWithoutRecursion() {
+        var invoker = new SpelSqlExpressionInvoker() {
+            @Override
+            public Object invoke(NativeSql sql, EntityColumnMapping mapping, Map<String, Object> row) {
+                return switch (sql.getSql()) {
+                    case "custom()" -> 9;
+                    case "unknown()" -> null;
+                    default -> super.invoke(sql, mapping, row);
+                };
+            }
+        };
+        var mapping = Mockito.mock(EntityColumnMapping.class);
+        var row = Map.<String, Object>of("age", 7);
+        assertEquals(9, invoker.invokeOrDefault(NativeSql.of("custom()"), mapping, row, 7));
+        assertEquals(7, invoker.invokeOrDefault(NativeSql.of("unknown()"), mapping, row, 7));
+        assertEquals(10, invoker.invokeOrDefault(NativeSql.of("age + ?", 3), mapping, row, 7));
+    }
+
+    @Test
     public void separatesSqlNullFromUnsupportedSyntaxAndRebindsCachedParameters() {
         var invoker = new SpelSqlExpressionInvoker();
         var mapping = Mockito.mock(EntityColumnMapping.class);

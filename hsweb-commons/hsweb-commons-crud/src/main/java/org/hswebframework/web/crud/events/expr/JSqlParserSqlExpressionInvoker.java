@@ -98,8 +98,7 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
             String op = binary.getStringExpression().toUpperCase(Locale.ROOT);
             return switch (op) {
                 case "AND", "OR" -> logical(left, right, op.equals("OR"));
-                case "+", "-", "*", "/" -> (m, args, row) ->
-                    arithmetic(op, left.apply(m, args, row), right.apply(m, args, row));
+                case "+", "-", "*", "/", "%" -> arithmetic(op, left, right);
                 case "=", "<>", "!=", "<", "<=", ">", ">=" -> (m, args, row) ->
                     compare(op, left.apply(m, args, row), right.apply(m, args, row));
                 default -> constant(UNRESOLVED);
@@ -207,6 +206,10 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
         return new BigDecimal(value.toString());
     }
 
+    private static Value arithmetic(String op, Value left, Value right) {
+        return (m, args, row) -> arithmetic(op, left.apply(m, args, row), right.apply(m, args, row));
+    }
+
     private static Object arithmetic(String op, Object left, Object right) {
         if (left == UNRESOLVED || right == UNRESOLVED) return UNRESOLVED;
         if (left == null || right == null) return null;
@@ -217,6 +220,7 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
                 case "+" -> x + y;
                 case "-" -> x - y;
                 case "*" -> x * y;
+                case "%" -> x % y;
                 default -> x / y;
             };
             return Double.isFinite(result) ? result : UNRESOLVED;
@@ -226,6 +230,7 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
             case "+" -> x.add(y);
             case "-" -> x.subtract(y);
             case "*" -> x.multiply(y);
+            case "%" -> x.remainder(y);
             default -> {
                 // 非整除的整数除法在不同数据库中可能截断或保留小数。
                 BigDecimal quotient = x.divide(y);
@@ -255,6 +260,7 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
         Value[] values = params.stream().map(JSqlParserSqlExpressionInvoker::compile).toArray(Value[]::new);
         int count = values.length;
         if (count == 0) return constant(UNRESOLVED);
+        if (name.equals("MOD") && count == 2) return arithmetic("%", values[0], values[1]);
         if (name.equals("COALESCE") || name.equals("IFNULL") && count == 2) {
             return (m, args, row) -> {
                 for (Value value : values) {
@@ -320,7 +326,8 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
             if (first == null || second == null || count == 3 && third == null) return null;
             if (!(first instanceof String text)) return UNRESOLVED;
             if (!replace) return substring(text, second, third);
-            return second instanceof String from && third instanceof String to ? text.replace(from, to) : UNRESOLVED;
+            if (!(second instanceof String from) || !(third instanceof String to)) return UNRESOLVED;
+            return from.isEmpty() ? text : text.replace(from, to);
         };
     }
 

@@ -113,6 +113,21 @@ public class JSqlParserSqlExpressionInvokerTest {
     }
 
     @Test
+    public void remainderAndReplacementFollowSqlSemantics() {
+        row.put("age", 7);
+        assertEquals("1", evaluate("age % ?", 3).toString());
+        assertEquals("-1", evaluate("mod(-age, ?)", 3).toString());
+        assertEquals("1.25", evaluate("mod(7.25, 3)").toString());
+        assertEquals(1.5d, evaluate("mod(?, 3)", 7.5d));
+        assertSame(UNKNOWN, evaluate("age % 0"));
+        assertSame(UNKNOWN, evaluate("mod(?, 0)", 7d));
+        assertNull(evaluate("mod(age, null)"));
+        assertEquals("abc", evaluate("replace('abc', ?, 'X')", ""));
+        assertEquals("ac", evaluate("replace('abc', 'b', '')"));
+        assertNull(evaluate("replace('abc', '', null)"));
+    }
+
+    @Test
     public void unresolvedInputNeverBecomesAnExplicitNullOrExecutesSpel() {
         for (String sql : new String[]{"1/0", "7/2", "missing", "unknown_fn(null)", "round(2, 'x')",
             "concat('x', null)", "1; select 2", "T(java.lang.Math).abs(-1)", "now()", "?", "(select 1)"}) {

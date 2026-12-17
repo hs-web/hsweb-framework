@@ -13,6 +13,7 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.ReflectiveMethodResolver;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
 import org.springframework.util.Assert;
+import org.springframework.util.ClassUtils;
 import reactor.function.Function3;
 
 import java.util.*;
@@ -22,16 +23,23 @@ import java.util.concurrent.atomic.AtomicLong;
 public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
 
     private static final Object UNRESOLVED = new Object();
+    // 旧扩展可能仅覆盖 invoke。只在构造时判断，保留其 null 表示无法求值的约定。
+    private final boolean customInvoke = ClassUtils
+        .getMethod(getClass(), "invoke", NativeSql.class, EntityColumnMapping.class, Map.class)
+        .getDeclaringClass() != SpelSqlExpressionInvoker.class;
+
     static ExtMapAccessor accessor = new ExtMapAccessor();
 
     @Override
     public Object invoke(NativeSql sql, EntityColumnMapping mapping, Map<String, Object> object) {
-        return invokeOrDefault(sql, mapping, object, null);
+        Object value = super.invoke(sql, mapping, object);
+        return value == UNRESOLVED ? null : value;
     }
 
     @Override
     public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
                                   Map<String, Object> object, Object fallback) {
+        if (customInvoke) return super.invokeOrDefault(sql, mapping, object, fallback);
         Object value = super.invoke(sql, mapping, object);
         return value == UNRESOLVED ? fallback : value;
     }
