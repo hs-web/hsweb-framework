@@ -137,10 +137,12 @@ public class DefaultR2dbcExecutorTransactionTest {
     }
 
     @Test
-    public void rawSqlAndDelimitedRequestsKeepTheirTransaction() {
-        executor.update(UPDATE.getSql()).block(TIMEOUT);
-        executor.update(SqlRequests.of(UPDATE.getSql() + ";")).block(TIMEOUT);
-        assertValue(2, 2);
+    public void requestAndStringOverloadsKeepTheirTransactionBoundaries() {
+        String sql = UPDATE.getSql() + ";";
+        executor.update(SqlRequests.of(sql)).block(TIMEOUT);
+        assertValue(1, 0);
+        executor.update(sql).block(TIMEOUT);
+        assertValue(2, 1);
     }
 
     @Test

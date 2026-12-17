@@ -180,12 +180,8 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
                    transactionManager = TransactionManagers.reactiveTransactionManager)
     public Mono<Integer> update(SqlRequest request) {
         Mono<Integer> update = super.update(request);
-        // 手动创建的执行器沿用其流式重载的事务策略。
-        if (transactionManager == null) {
-            return update;
-        }
-        // 一个请求可能展开为多条语句。内部调用流式重载不会经过 Spring 事务代理。
-        if (request instanceof BatchSqlRequest || (request.isNotEmpty() && request.getSql().indexOf(';') >= 0)) {
+        // 批量请求会展开为多条语句，内部调用流式重载不会经过 Spring 事务代理。
+        if (request instanceof BatchSqlRequest && transactionManager != null) {
             return TransactionalOperator.create(transactionManager).transactional(update);
         }
         return update;
