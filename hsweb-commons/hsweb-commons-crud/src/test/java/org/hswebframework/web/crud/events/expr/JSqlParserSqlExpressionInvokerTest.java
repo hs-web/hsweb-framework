@@ -1,5 +1,7 @@
 package org.hswebframework.web.crud.events.expr;
 
+import org.hswebframework.ezorm.core.ValueCodec;
+import org.hswebframework.ezorm.rdb.codec.BooleanValueCodec;
 import org.hswebframework.ezorm.rdb.codec.EnumValueCodec;
 import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
@@ -10,6 +12,7 @@ import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.junit.Test;
 import reactor.function.Function3;
 
+import java.sql.JDBCType;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,6 +50,45 @@ public class JSqlParserSqlExpressionInvokerTest {
         assertNull(evaluate(sql, "fail"));
         assertSame(UNKNOWN, evaluate(sql));
         assertSame(UNKNOWN, evaluate("case when missing is null then 0 end"));
+    }
+
+    @Test
+    public void booleanConditionsUseTheCurrentColumnStorageAndPreserveNull() {
+        var column = new RDBColumnMetadata();
+        column.setName("enabled_flag");
+        column.setAlias("active");
+        column.setValueCodec(new BooleanValueCodec(JDBCType.INTEGER));
+        table.addColumn(column);
+        mapping.addMapping("enabled_flag", "active");
+        String sql = "case when enabled_flag = ? then 'yes' else 'no' end";
+        row.put("active", true);
+        assertEquals("yes", evaluate(sql, 1));
+        assertEquals("yes", evaluate("case ENABLED_FLAG when 1 then 'yes' end"));
+        row.put("active", false);
+        assertEquals("no", evaluate(sql, 1));
+        assertEquals("1", evaluate("coalesce(enabled_flag, 0) + 1").toString());
+        row.put("enabled_flag", null);
+        assertEquals(true, evaluate("enabled_flag is null"));
+        row.put("enabled_flag", true);
+        column.setValueCodec(new BooleanValueCodec(JDBCType.BOOLEAN));
+        assertEquals("yes", evaluate(sql, true));
+        row.clear();
+        assertSame(UNKNOWN, evaluate(sql, true));
+    }
+
+    @Test
+    public void directScalarsDoNotInvokeCustomWriteCodecs() {
+        var column = new RDBColumnMetadata();
+        column.setName("flag");
+        column.setValueCodec(new ValueCodec<>() {
+            public Object encode(Object value) { throw new AssertionError("write codec"); }
+            public Object decode(Object value) { return value; }
+        });
+        table.addColumn(column);
+        for (Object value : new Object[]{true, 1, "one"}) {
+            row.put("flag", value);
+            assertEquals(true, evaluate("flag = ?", value));
+        }
     }
 
     @Test
@@ -125,6 +167,23 @@ public class JSqlParserSqlExpressionInvokerTest {
         assertEquals("abc", evaluate("replace('abc', ?, 'X')", ""));
         assertEquals("ac", evaluate("replace('abc', 'b', '')"));
         assertNull(evaluate("replace('abc', '', null)"));
+    }
+
+    @Test
+    public void divideOnlyReturnsExactPortableResults() {
+        String sql = "amount / ?";
+        row.put("amount", -12L);
+        assertEquals("4", evaluate(sql, -3).toString());
+        assertSame(UNKNOWN, evaluate(sql, 0));
+        assertSame(UNKNOWN, evaluate(sql, 5));
+        assertSame(UNKNOWN, evaluate(sql, 7));
+        assertEquals("0", evaluate("0 / -7").toString());
+        assertEquals("9223372036854775808", evaluate("18446744073709551616 / 2").toString());
+        assertEquals("3.5", evaluate("7.0 / 2").toString());
+        assertSame(UNKNOWN, evaluate("7.0 / 3"));
+        assertSame(UNKNOWN, evaluate("7.0 / 0.0"));
+        assertNull(evaluate("null / 0"));
+        assertNull(evaluate("mod(null, 0)"));
     }
 
     @Test

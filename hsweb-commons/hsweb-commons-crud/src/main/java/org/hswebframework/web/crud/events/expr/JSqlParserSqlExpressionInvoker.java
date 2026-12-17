@@ -6,6 +6,7 @@ import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Column;
 import org.apache.commons.lang3.StringUtils;
+import org.hswebframework.ezorm.rdb.codec.BooleanValueCodec;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.web.crud.query.QueryHelperUtils;
@@ -117,13 +118,17 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
         String camel = QueryHelperUtils.toHump(key);
         return (mapping, args, row) -> {
             Object value = row.getOrDefault(key, UNRESOLVED);
+            if (value == null || value instanceof String || value instanceof Number) return value;
+
+            var column = mapping.getColumnByName(key).orElse(null);
             if (value == UNRESOLVED) {
-                String property = mapping.getColumnPropertyMapping().getOrDefault(key, camel);
+                String property = mapping.getPropertyByColumnName(key).orElse(column == null ? camel : column.getAlias());
                 value = row.getOrDefault(property, UNRESOLVED);
             }
-            if (value instanceof Enum<?>) {
-                var column = mapping.getColumnByName(key).orElse(null);
-                return column == null ? UNRESOLVED : column.encode(value);
+            // 比较时使用列的存储值，不对所有字段重跑写入编码器。
+            if (column == null) return value instanceof Enum<?> ? UNRESOLVED : value;
+            if (value instanceof Enum<?> || value instanceof Boolean && column.getValueCodec() instanceof BooleanValueCodec) {
+                return column.encode(value);
             }
             return value;
         };
@@ -230,11 +235,13 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
             case "+" -> x.add(y);
             case "-" -> x.subtract(y);
             case "*" -> x.multiply(y);
-            case "%" -> x.remainder(y);
+            case "%" -> y.signum() == 0 ? UNRESOLVED : x.remainder(y);
             default -> {
-                // 非整除的整数除法在不同数据库中可能截断或保留小数。
-                BigDecimal quotient = x.divide(y);
-                yield x.scale() == 0 && y.scale() == 0 && quotient.scale() > 0 ? UNRESOLVED : quotient;
+                if (y.signum() == 0) yield UNRESOLVED;
+                if (x.scale() != 0 || y.scale() != 0) yield x.divide(y);
+                // 整数不能整除时各库结果不同。用乘回校验整除，避免循环小数逐行抛异常。
+                BigDecimal quotient = x.divide(y, RoundingMode.DOWN);
+                yield quotient.multiply(y).compareTo(x) == 0 ? quotient : UNRESOLVED;
             }
         };
     }
