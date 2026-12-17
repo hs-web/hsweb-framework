@@ -220,6 +220,22 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void nativeCaseUsesTheSameOldRowInTheEventAndDatabase() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        for (int expected : new int[]{5, 3, 1, 0}) {
+            reactiveRepository.createUpdate()
+                .set("name", "prepare-direct")
+                .set("age", NativeSql.of("case when age - ? <= ? then 0 else age - ? end", 2, 0, 2))
+                .where("id", entity.getId()).execute().block();
+            var stored = reactiveRepository.findById(entity.getId()).block();
+            assertEquals(Integer.valueOf(expected), stored.getAge());
+            assertEquals(stored.getAge(), listener.lastModifiedAge);
+            assertEquals("prepared", stored.getName());
+        }
+    }
+
+    @Test
     public void prepareCannotReplaceNativeSqlAndParametersKeepTheirOrder() {
         var entity = EventTestEntity.of("old", 7);
         reactiveRepository.insert(entity).block();

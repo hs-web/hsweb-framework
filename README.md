@@ -138,7 +138,9 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。单行更新在原赋值键上回填普通字段，避免属性名和物理列名重复。实体更新保留 prepare 结果需要配套的 EasyORM。
 
-使用 `NativeSql` 时，默认求值器按参数顺序和每行旧值推算 SpEL 支持的表达式。求值成功的空值会清空事件字段，无法求值时保留旧值。prepare 不会改写原生表达式及其预期值。自定义 `SqlExpressionInvoker` 仍可只实现 `invoke`，其返回的 null 表示无法推算。需要明确置空时优先用 `setNull`。
+`NativeSql` 更新事件默认使用 `JSqlParserSqlExpressionInvoker`。按 SQL 模板缓存编译结果，每行使用当前映射、旧值和本次参数求值。支持两种 CASE、普通比较、AND / OR / NOT、IS NULL、基础算术、COALESCE、IFNULL、NULLIF、ABS、ROUND、CEIL、FLOOR 及常用字符串函数。只求值命中的分支。求值成功的 NULL 清空事件字段，缺少参数、无法识别的列或不支持的表达式保留旧值。prepare 不会改写原生表达式及其预期值。
+
+自定义 `SqlExpressionInvoker` Bean 优先。仅使用原有 `invoke` 时返回 null 表示无法推算。依赖旧 SpEL 语法的应用可以显式提供 `SpelSqlExpressionInvoker` Bean。默认求值器不会将未识别的 SQL 交给 SpEL 执行。事件值是按写前数据推算的预期值，不能代替依赖数据库排序规则、精度、时区或并发状态的实际结果。明确清空字段使用 `setNull`。
 
 普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。
 

@@ -2,21 +2,20 @@ package org.hswebframework.web.crud.events.expr;
 
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
-import org.junit.jupiter.api.Test;
+import org.junit.Test;
 import org.mockito.Mockito;
 import reactor.function.Function3;
 
 import java.util.Collections;
 import java.util.Map;
-import java.util.function.BiFunction;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.Assert.*;
 
-class SpelSqlExpressionInvokerTest {
+public class SpelSqlExpressionInvokerTest {
 
 
     @Test
-    void separatesSqlNullFromUnsupportedSyntaxAndRebindsCachedParameters() {
+    public void separatesSqlNullFromUnsupportedSyntaxAndRebindsCachedParameters() {
         var invoker = new SpelSqlExpressionInvoker();
         var mapping = Mockito.mock(EntityColumnMapping.class);
         var row = Map.<String, Object>of("age", 7);
@@ -30,7 +29,7 @@ class SpelSqlExpressionInvokerTest {
     }
 
     @Test
-    void test() {
+    public void test() {
         SpelSqlExpressionInvoker invoker = new SpelSqlExpressionInvoker();
 
         Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> func = invoker.compile("name + 1 + ?");
@@ -42,7 +41,7 @@ class SpelSqlExpressionInvokerTest {
     }
 
     @Test
-    void testFunction() {
+    public void testFunction() {
         SpelSqlExpressionInvoker invoker = new SpelSqlExpressionInvoker();
         EntityColumnMapping mapping = Mockito.mock(EntityColumnMapping.class);
 
@@ -55,7 +54,7 @@ class SpelSqlExpressionInvokerTest {
     }
 
     @Test
-    void testAddNull(){
+    public void testAddNull(){
         SpelSqlExpressionInvoker invoker = new SpelSqlExpressionInvoker();
         EntityColumnMapping mapping = Mockito.mock(EntityColumnMapping.class);
 
@@ -65,7 +64,7 @@ class SpelSqlExpressionInvokerTest {
     }
 
     @Test
-    void testSnake() {
+    public void testSnake() {
         SpelSqlExpressionInvoker invoker = new SpelSqlExpressionInvoker();
         EntityColumnMapping mapping = Mockito.mock(EntityColumnMapping.class);
 

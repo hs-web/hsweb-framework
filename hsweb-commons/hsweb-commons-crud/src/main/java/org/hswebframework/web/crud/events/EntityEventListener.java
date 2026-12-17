@@ -262,11 +262,11 @@ public class EntityEventListener implements EventListener, Ordered {
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
         Map<String, Object> map = FastBeanCopier.copy(old, new HashMap<>());
 
-        for (RDBColumnMetadata column : mapping.getTable().getColumns()) {
-            if (map.containsKey(column.getAlias())) {
-                map.put(column.getName(), map.get(column.getAlias()));
-            }
-        }
+        // Bean 拷贝会省略 null。已映射的空列仍需参与 IS NULL 和 COALESCE 求值。
+        mapping.getColumnPropertyMapping().forEach((column, property) -> {
+            map.putIfAbsent(property, null);
+            map.put(column, map.get(property));
+        });
 
         return map;
     }
