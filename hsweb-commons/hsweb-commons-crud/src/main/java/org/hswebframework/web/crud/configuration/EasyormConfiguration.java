@@ -144,7 +144,7 @@ public class EasyormConfiguration {
         DefaultEntityEventListenerConfigure configure = new DefaultEntityEventListenerConfigure();
         customizers.forEach(customizer -> customizer.customize(configure));
         EntityEventListener entityEventListener = new EntityEventListener(eventPublisher, configure);
-        entityEventListener.setExpressionInvoker(invokers.getIfAvailable(JSqlParserSqlExpressionInvoker::createDefault));
+        entityEventListener.setExpressionInvoker(invokers.getIfAvailable(JSqlParserSqlExpressionInvoker::new));
 
         return entityEventListener;
     }

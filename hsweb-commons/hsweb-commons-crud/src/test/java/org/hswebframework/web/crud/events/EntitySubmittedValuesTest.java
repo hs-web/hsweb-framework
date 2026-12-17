@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.doReturn;
@@ -101,8 +102,22 @@ public class EntitySubmittedValuesTest {
     }
 
     @Test
-    public void builtInParserReadsExtensionsThroughOrmAndKeepsRowsIndependent() {
-        var invoker = JSqlParserSqlExpressionInvoker.createDefault();
+    public void parserSubclassCanOverrideEvaluationWithoutChangingTheCompiler() {
+        var invoker = new JSqlParserSqlExpressionInvoker() {
+            @Override
+            public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
+                                          Map<String, Object> row, Object fallback) {
+                return fallback;
+            }
+        };
+        var before = EventTestEntity.of("first", 7);
+        var evaluate = invoker.bind(eventMapping(), before, () -> Map.of("age", 7));
+        assertEquals(7, evaluate.apply(NativeSql.of("null"), "age"));
+    }
+
+    @Test
+    public void parserReadsExtensionsThroughOrmAndKeepsRowsIndependent() {
+        var invoker = new JSqlParserSqlExpressionInvoker();
         var mapping = eventMapping(ExtendableEntity.class);
         for (int age : new int[]{7, 12}) {
             var before = new ExtendableEntity<>();
@@ -121,13 +136,21 @@ public class EntitySubmittedValuesTest {
         var original = GlobalConfig.getPropertyOperator();
         try {
             GlobalConfig.setPropertyOperator(custom);
-            var invoker = JSqlParserSqlExpressionInvoker.createDefault();
-            var evaluate = invoker.bind(eventMapping(), before, () -> Map.of("id", "legacy", "c_age", 1, "age", 1));
-            assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
-            assertEquals("legacy", evaluate.apply(NativeSql.of("id"), "name"));
-            assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
-            assertEquals(99, evaluate.apply(NativeSql.of("age"), "age"));
-            assertEquals(99, evaluate.apply(NativeSql.of("unsupported()"), "age"));
+            for (var invoker : List.of(new JSqlParserSqlExpressionInvoker(), JSqlParserSqlExpressionInvoker.createDefault())) {
+                var copies = new AtomicInteger();
+                var evaluate = invoker.bind(eventMapping(), before, () -> {
+                    copies.incrementAndGet();
+                    return Map.of("id", "legacy", "c_age", 1, "age", 1);
+                });
+                assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
+                assertEquals(99, evaluate.apply(NativeSql.of("unsupported()"), "age"));
+                assertNull(evaluate.apply(NativeSql.of("null"), "age"));
+                assertEquals(0, copies.get());
+                assertEquals("legacy", evaluate.apply(NativeSql.of("id"), "name"));
+                assertEquals(99, evaluate.apply(NativeSql.of("age"), "age"));
+                assertEquals(99, evaluate.apply(NativeSql.of("missing"), "age"));
+                assertEquals(1, copies.get());
+            }
         } finally {
             GlobalConfig.setPropertyOperator(original);
         }
@@ -153,7 +176,7 @@ public class EntitySubmittedValuesTest {
     @Test
     public void nativeExpressionsOnlyReadVisitedColumnsFromTheOriginalRow() {
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
-        listener.setExpressionInvoker(JSqlParserSqlExpressionInvoker.createDefault());
+        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker());
         var before = new CountedEntity();
         before.setAge(7);
         var columns = new LinkedHashMap<String, Object>();
@@ -189,7 +212,7 @@ public class EntitySubmittedValuesTest {
         var config = new DefaultEntityEventListenerConfigure();
         config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
         var listener = new EntityEventListener(event -> {}, config);
-        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var calls = new AtomicInteger();
         listener.setExpressionInvoker((sql, mapping, row) -> {
             calls.incrementAndGet();
             return "first".equals(row.get("name")) ? 9 : null;

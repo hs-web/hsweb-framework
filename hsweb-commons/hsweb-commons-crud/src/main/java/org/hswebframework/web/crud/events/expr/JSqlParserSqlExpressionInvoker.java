@@ -44,31 +44,31 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
         }
     }
 
-    /**
-     * 只有内置求值器直接执行列节点。自定义子类沿用完整 Map 和原有的调用、编译扩展点。
-     */
+    /** 保留已有调用入口，等价于直接构造。 */
     public static JSqlParserSqlExpressionInvoker createDefault() {
-        return new BuiltIn();
+        return new JSqlParserSqlExpressionInvoker();
     }
 
-    private static final class BuiltIn extends JSqlParserSqlExpressionInvoker {
-        @Override
-        public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
-                                                        Supplier<Map<String, Object>> fullMapping) {
-            Columns row = new EntityColumns(mapping, before, fullMapping);
-            return (sql, property) -> {
-                Object value;
-                try {
-                    Value compiled = (Value) expression(sql.getSql());
-                    value = compiled.apply(mapping, sql.getParameters(), row);
-                } catch (ArithmeticException | IllegalArgumentException error) {
-                    value = UNRESOLVED;
-                }
-                return value == UNRESOLVED
-                    ? PropertyUtils.getProperty(before, property, mapping).orElse(null)
-                    : value;
-            };
+    @Override
+    public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
+                                                    Supplier<Map<String, Object>> fullMapping) {
+        // 子类可能重写 invokeOrDefault，或编译出非 Value 的函数，沿用完整 Map 的调用链。
+        if (getClass() != JSqlParserSqlExpressionInvoker.class) {
+            return super.bind(mapping, before, fullMapping);
         }
+        Columns row = new EntityColumns(mapping, before, fullMapping);
+        return (sql, property) -> {
+            Object value;
+            try {
+                Value compiled = (Value) expression(sql.getSql());
+                value = compiled.apply(mapping, sql.getParameters(), row);
+            } catch (ArithmeticException | IllegalArgumentException error) {
+                value = UNRESOLVED;
+            }
+            return value == UNRESOLVED
+                ? PropertyUtils.getProperty(before, property, mapping).orElse(null)
+                : value;
+        };
     }
 
     @RequiredArgsConstructor

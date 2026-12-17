@@ -144,9 +144,9 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 默认求值器按本模块声明的 JSqlParser 4.6 编译，应用覆盖到不兼容的主版本可能出现链接错误。支持 `%` 和 `MOD` 取余，`REPLACE` 的查找串为空时保留输入。除数为零或无法跨数据库确定的整数除法结果保留旧值。
 
-事件保留独立的 after 实体。框架通过 `JSqlParserSqlExpressionInvoker.createDefault()` 创建内置求值器。表达式用到的已映射列和推算失败时的目标旧值均通过 ORM `PropertyUtils` 从 before 读取，保留自定义属性读取和扩展属性语义。首次遇到未识别的键才展开一次完整映射，供非持久化属性查找使用。
+事件保留独立的 after 实体。直接构造 `JSqlParserSqlExpressionInvoker` 与调用 `createDefault()` 等价。表达式用到的已映射列和推算失败时的目标旧值均通过 ORM `PropertyUtils` 从 before 读取，保留自定义属性读取和扩展属性语义。首次遇到未识别的键才展开一次完整映射，供非持久化属性查找使用。
 
-显式注册的求值器（包括直接构造的 JSqlParser、其子类和 SpEL）沿用 `SqlExpressionInvoker.bind` 的默认行为，每行共享一份包含列名、属性名和已映射空值的可变 Map。已有的 `invokeOrDefault` 和 `compile` 重写仍然生效。
+JSqlParser 的子类默认沿用 `SqlExpressionInvoker.bind` 的完整映射，每行共享一份包含列名、属性名和已映射空值的可变 Map。已有的 `invokeOrDefault` 和 `compile` 重写仍然生效。
 
 自定义 `SqlExpressionInvoker` Bean 优先。显式注册的 `SpelSqlExpressionInvoker` 和只实现 `invoke` 的扩展使用接口默认方法。每次求值只调用一次 `invoke`，返回 null 时事件字段保留旧值，即使 SpEL 成功算出 null。明确清空字段使用 `setNull`。默认 JSqlParser 能区分 SQL NULL 和无法推算的结果，不会自动回退到 SpEL。
 
