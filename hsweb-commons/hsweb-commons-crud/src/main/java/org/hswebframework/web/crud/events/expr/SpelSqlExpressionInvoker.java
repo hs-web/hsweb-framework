@@ -3,7 +3,6 @@ package org.hswebframework.web.crud.events.expr;
 import jakarta.annotation.Nonnull;
 import lombok.extern.slf4j.Slf4j;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
-import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.web.crud.query.QueryHelperUtils;
 import org.hswebframework.web.recycler.Recycler;
 import org.springframework.context.expression.MapAccessor;
@@ -13,7 +12,6 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.ReflectiveMethodResolver;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
 import org.springframework.util.Assert;
-import org.springframework.util.ClassUtils;
 import reactor.function.Function3;
 
 import java.util.*;
@@ -22,27 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @Slf4j
 public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
 
-    private static final Object UNRESOLVED = new Object();
-    // 旧扩展可能仅覆盖 invoke。只在构造时判断，保留其 null 表示无法求值的约定。
-    private final boolean customInvoke = ClassUtils
-        .getMethod(getClass(), "invoke", NativeSql.class, EntityColumnMapping.class, Map.class)
-        .getDeclaringClass() != SpelSqlExpressionInvoker.class;
-
     static ExtMapAccessor accessor = new ExtMapAccessor();
-
-    @Override
-    public Object invoke(NativeSql sql, EntityColumnMapping mapping, Map<String, Object> object) {
-        Object value = super.invoke(sql, mapping, object);
-        return value == UNRESOLVED ? null : value;
-    }
-
-    @Override
-    public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
-                                  Map<String, Object> object, Object fallback) {
-        if (customInvoke) return super.invokeOrDefault(sql, mapping, object, fallback);
-        Object value = super.invoke(sql, mapping, object);
-        return value == UNRESOLVED ? fallback : value;
-    }
 
     protected static class SqlFunctions extends HashMap<String, Object> {
 
@@ -157,7 +135,7 @@ public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
 
             return (mapping, args, object) -> {
                 if (errorCount.get() > 1024) {
-                    return UNRESOLVED;
+                    return null;
                 }
                 object = createArguments(mapping, object);
 
@@ -183,7 +161,7 @@ public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
                         } finally {
                             context.setRootObject(null);
                         }
-                        return UNRESOLVED;
+                        return null;
                     });
             };
         } catch (Throwable error) {
@@ -197,7 +175,7 @@ public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
 
     protected Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> spelError(String sql, Throwable error) {
         log.warn("create sql expression [{}] parser error", sql, error);
-        return (mapping, args, data) -> UNRESOLVED;
+        return (mapping, args, data) -> null;
     }
 
     static class ExtMapAccessor extends MapAccessor {
