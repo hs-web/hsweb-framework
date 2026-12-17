@@ -4,18 +4,15 @@ import org.hswebframework.ezorm.core.ValueCodec;
 import org.hswebframework.ezorm.rdb.codec.BooleanValueCodec;
 import org.hswebframework.ezorm.rdb.codec.EnumValueCodec;
 import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
-import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
 import org.hswebframework.ezorm.rdb.metadata.RDBTableMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.junit.Test;
-import reactor.function.Function3;
 
 import java.sql.JDBCType;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -93,19 +90,12 @@ public class JSqlParserSqlExpressionInvokerTest {
 
     @Test
     public void shortCircuitPreservesParameterPositionsAndDoesNotCaptureValues() {
-        var calls = new AtomicInteger();
-        var evaluator = new JSqlParserSqlExpressionInvoker() {
-            @Override
-            protected Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> compile(String sql) {
-                calls.incrementAndGet();
-                return super.compile(sql);
-            }
-        };
         String sql = "case code when ? then '?' when ? then coalesce(?, 1/0) else ? end";
-        assertEquals("?", evaluator.invoke(NativeSql.of(sql, 1, 2, 3, 4), mapping, Map.of("code", 1)));
-        assertEquals(7, evaluator.invoke(NativeSql.of(sql, 1, 2, 7, 4), mapping, Map.of("code", 2L)));
-        assertEquals(8, evaluator.invoke(NativeSql.of(sql, 1, 2, 7, 8), mapping, Map.of("code", 3)));
-        assertEquals(1, calls.get());
+        var compiled = invoker.expression(sql);
+        assertEquals("?", invoker.invoke(NativeSql.of(sql, 1, 2, 3, 4), mapping, Map.of("code", 1)));
+        assertEquals(7, invoker.invoke(NativeSql.of(sql, 1, 2, 7, 4), mapping, Map.of("code", 2L)));
+        assertEquals(8, invoker.invoke(NativeSql.of(sql, 1, 2, 7, 8), mapping, Map.of("code", 3)));
+        assertSame(compiled, invoker.expression(sql));
         assertEquals("?", evaluate("coalesce('?', ?)", 9));
         assertEquals("it's", evaluate("'it''s'"));
     }

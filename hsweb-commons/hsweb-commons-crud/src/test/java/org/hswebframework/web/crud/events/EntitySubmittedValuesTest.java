@@ -14,6 +14,7 @@ import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.hswebframework.web.api.crud.entity.ExtendableEntity;
 import org.hswebframework.web.crud.entity.EventTestEntity;
+import org.hswebframework.web.crud.events.expr.AbstractSqlExpressionInvoker;
 import org.hswebframework.web.crud.events.expr.JSqlParserSqlExpressionInvoker;
 import org.hswebframework.web.event.GenericsPayloadApplicationEvent;
 import org.junit.Test;
@@ -78,9 +79,9 @@ public class EntitySubmittedValuesTest {
     }
 
     @Test
-    public void registeredParserSubclassKeepsItsFallbackAndCustomCompiler() {
+    public void customCompilerReceivesTheCompleteRowAndFallback() {
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
-        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker() {
+        listener.setExpressionInvoker(new AbstractSqlExpressionInvoker() {
             @Override
             public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
                                           Map<String, Object> row, Object fallback) {
@@ -102,17 +103,27 @@ public class EntitySubmittedValuesTest {
     }
 
     @Test
-    public void parserSubclassCanOverrideEvaluationWithoutChangingTheCompiler() {
-        var invoker = new JSqlParserSqlExpressionInvoker() {
+    public void customInvokerCanDelegateSqlNullAndFallbackToParser() {
+        var parser = new JSqlParserSqlExpressionInvoker();
+        SqlExpressionInvoker invoker = new SqlExpressionInvoker() {
+            @Override
+            public Object invoke(NativeSql sql, EntityColumnMapping mapping, Map<String, Object> row) {
+                return invokeOrDefault(sql, mapping, row, null);
+            }
+
             @Override
             public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
                                           Map<String, Object> row, Object fallback) {
-                return fallback;
+                if ("custom".equals(sql.getSql())) return row.get("name");
+                return parser.invokeOrDefault(sql, mapping, row, fallback);
             }
         };
         var before = EventTestEntity.of("first", 7);
-        var evaluate = invoker.bind(eventMapping(), before, () -> Map.of("age", 7));
-        assertEquals(7, evaluate.apply(NativeSql.of("null"), "age"));
+        var evaluate = invoker.bind(eventMapping(), before, () -> Map.of("name", "first", "age", 7));
+        assertEquals("first", evaluate.apply(NativeSql.of("custom"), "name"));
+        assertEquals(7, evaluate.apply(NativeSql.of("c_age"), "age"));
+        assertNull(evaluate.apply(NativeSql.of("null"), "age"));
+        assertEquals(7, evaluate.apply(NativeSql.of("unsupported()"), "age"));
     }
 
     @Test

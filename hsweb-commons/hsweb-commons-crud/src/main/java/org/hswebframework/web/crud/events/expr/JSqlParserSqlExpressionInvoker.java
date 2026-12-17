@@ -24,8 +24,9 @@ import java.util.function.Supplier;
 
 /**
  * 基于写前行推算 NativeSql 赋值。仅编译支持的标量表达式，不执行 SQL。
+ * 自定义求值时实现 {@link org.hswebframework.web.crud.events.SqlExpressionInvoker} 并委托给此类。
  */
-public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
+public final class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
 
     // SQL NULL（包括条件的 UNKNOWN）是合法的求值结果，不能与无法推算混淆。
     private static final Object UNRESOLVED = new Object();
@@ -52,10 +53,6 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
     @Override
     public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
                                                     Supplier<Map<String, Object>> fullMapping) {
-        // 子类可能重写 invokeOrDefault，或编译出非 Value 的函数，沿用完整 Map 的调用链。
-        if (getClass() != JSqlParserSqlExpressionInvoker.class) {
-            return super.bind(mapping, before, fullMapping);
-        }
         Columns row = new EntityColumns(mapping, before, fullMapping);
         return (sql, property) -> {
             Object value;
