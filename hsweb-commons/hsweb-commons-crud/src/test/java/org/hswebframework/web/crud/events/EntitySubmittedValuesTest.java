@@ -36,11 +36,12 @@ public class EntitySubmittedValuesTest {
             mapping.addMapping(column.getName(), property);
         }
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
-        var assignments = Map.<String, Object>of("c_name", new UpdateAssignments.IfNull("new"),
+        var assignments = Map.<String, java.util.function.UnaryOperator<Object>>of("c_name", new UpdateAssignments.IfNull("new"),
                                                 "c_age", new UpdateAssignments.Increment(2));
-        var columns = new LinkedHashMap<>(assignments);
+        var columns = new LinkedHashMap<String, Object>();
         var context = EventContext.create()
             .set(MappingContextKeys.columnMapping, mapping)
+            .set(EntityEventListener.updateExpressions, assignments)
             .set(MappingContextKeys.updateColumnInstance, columns);
         List<Object> before = List.of(EventTestEntity.of("old", 7), EventTestEntity.of(null, null));
         var after = listener.createAfterData(before, context);
@@ -61,7 +62,7 @@ public class EntitySubmittedValuesTest {
         listener.prepareUpdateInstance(before, after, context);
         assertEquals(Integer.valueOf(9), first.getAge());
         assertEquals("new", second.getName());
-        assertEquals(assignments, columns);
+        assertTrue(columns.isEmpty());
         assertEquals(Integer.valueOf(7), ((EventTestEntity) before.get(0)).getAge());
     }
 

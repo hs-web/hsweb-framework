@@ -17,7 +17,6 @@ import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.mapping.events.ReactiveResultHolder;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
-import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
 import org.hswebframework.web.api.crud.entity.Entity;
 import org.hswebframework.web.bean.FastBeanCopier;
@@ -34,6 +33,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import static org.hswebframework.web.crud.events.EntityEventHelper.publishEvent;
 
@@ -46,6 +46,9 @@ public class EntityEventListener implements EventListener, Ordered {
     public static final ContextKey<List<Object>> readyToUpdateBeforeContextKey = ContextKey.of("readyToUpdateBefore");
     //更新后的数据
     public static final ContextKey<List<Object>> readyToUpdateAfterContextKey = ContextKey.of("readyToUpdateAfter");
+    // 可选的只读计算规则。旧 ORM 不提供这个键，普通更新无需加载新表达式类型。
+    static final ContextKey<Map<String, UnaryOperator<Object>>> updateExpressions =
+            ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
 
     private final ApplicationEventPublisher eventPublisher;
@@ -212,11 +215,6 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
 
                 Object value = entry.getValue();
-                if (value instanceof UpdateAssignments.Expression expression) {
-                    projectExpression(old, data, mapping, column, expression);
-                    continue;
-                }
-
                 //set null
                 if (value instanceof NullValue) {
                     value = null;
@@ -239,14 +237,20 @@ public class EntityEventListener implements EventListener, Ordered {
             }
             newValues.add(data);
         }
+        projectExpressions(olds, newValues, mapping, context);
         return newValues;
     }
 
-    private static void projectExpression(Object before, Object after, EntityColumnMapping mapping,
-                                          RDBColumnMetadata column, UpdateAssignments.Expression expression) {
-        String property = column.getAlias();
-        Object current = PropertyUtils.getProperty(before, property, mapping).orElse(null);
-        PropertyUtils.setProperty(after, property, expression.apply(current), mapping);
+    private static void projectExpressions(List<Object> before, List<Object> after,
+                                           EntityColumnMapping mapping, EventContext context) {
+        context.get(updateExpressions).ifPresent(expressions -> expressions.forEach((name, compute) ->
+            mapping.getColumnByName(name).ifPresent(column -> {
+                String property = column.getAlias();
+                for (int i = 0; i < before.size(); i++) {
+                    Object current = PropertyUtils.getProperty(before.get(i), property, mapping).orElse(null);
+                    PropertyUtils.setProperty(after.get(i), property, compute.apply(current), mapping);
+                }
+            })));
     }
 
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
@@ -282,6 +286,7 @@ public class EntityEventListener implements EventListener, Ordered {
             Map<String, Object> values = new LinkedHashMap<>();
             context.get(MappingContextKeys.instance).filter(Extendable.class::isInstance)
                 .map(Extendable.class::cast).map(Extendable::extensions).ifPresent(values::putAll);
+            context.get(updateExpressions).ifPresent(values::putAll);
             values.putAll(context.get(MappingContextKeys.submittedValues)
                 .orElseGet(() -> context.get(MappingContextKeys.updateColumnInstance).orElse(Collections.emptyMap())));
             Map<String, Object> snapshot = new LinkedHashMap<>();
@@ -329,15 +334,7 @@ public class EntityEventListener implements EventListener, Ordered {
                 .orElseThrow(UnsupportedOperationException::new);
 
         // prepare 可以编辑普通字段，表达式列在后续事件中仍应反映数据库将执行的操作。
-        instance.forEach((name, value) -> {
-            if (value instanceof UpdateAssignments.Expression expression) {
-                mapping.getColumnByName(name).ifPresent(column -> {
-                    for (int i = 0; i < before.size(); i++) {
-                        projectExpression(before.get(i), after.get(i), mapping, column, expression);
-                    }
-                });
-            }
-        });
+        projectExpressions(before, after, mapping, ctx);
         if (before.size() != 1) {
             return;
         }
@@ -345,6 +342,7 @@ public class EntityEventListener implements EventListener, Ordered {
         Object afterEntity = after.get(0);
         Object beforeEntity = before.get(0);
         Map<String, Object> copy = new HashMap<>(instance);
+        var expressions = ctx.get(updateExpressions).orElse(Collections.emptyMap());
 
         Map<String, Object> afterMap = FastBeanCopier.copy(afterEntity, new HashMap<>());
         Map<String, Object> beforeMap = FastBeanCopier.copy(beforeEntity, new HashMap<>());
@@ -371,7 +369,7 @@ public class EntityEventListener implements EventListener, Ordered {
             }
 
             // 事件中的预期值不能替代数据库按当前列值执行的表达式。
-            if (isExpression(origin)) {
+            if (origin instanceof NativeSql || expressions.containsKey(column.getName())) {
                 continue;
             }
             //设置新的值
@@ -385,7 +383,7 @@ public class EntityEventListener implements EventListener, Ordered {
         if (operator != null && MapUtils.isNotEmpty(copy)) {
             for (Map.Entry<String, Object> entry : copy.entrySet()) {
                 Object val = entry.getValue();
-                if (val instanceof NullValue || isExpression(val)) {
+                if (val instanceof NullValue || val instanceof NativeSql) {
                     continue;
                 }
                 operator.excludes(entry.getKey());
@@ -393,10 +391,6 @@ public class EntityEventListener implements EventListener, Ordered {
 
         }
 
-    }
-
-    private static boolean isExpression(Object value) {
-        return value instanceof NativeSql || value instanceof UpdateAssignments.Expression;
     }
 
     // 阻塞式更新
