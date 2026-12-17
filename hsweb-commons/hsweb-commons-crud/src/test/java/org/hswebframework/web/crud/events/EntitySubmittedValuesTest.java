@@ -1,5 +1,7 @@
 package org.hswebframework.web.crud.events;
 
+import org.hswebframework.ezorm.core.GlobalConfig;
+import org.hswebframework.ezorm.core.ObjectPropertyOperator;
 import org.hswebframework.ezorm.rdb.events.EventContext;
 import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
@@ -15,11 +17,13 @@ import org.hswebframework.web.crud.entity.EventTestEntity;
 import org.hswebframework.web.crud.events.expr.JSqlParserSqlExpressionInvoker;
 import org.hswebframework.web.event.GenericsPayloadApplicationEvent;
 import org.junit.Test;
+import reactor.function.Function3;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.doReturn;
@@ -72,6 +76,63 @@ public class EntitySubmittedValuesTest {
         assertEquals(Integer.valueOf(13), ((EventTestEntity) after.get(1)).getAge());
     }
 
+    @Test
+    public void registeredParserSubclassKeepsItsFallbackAndCustomCompiler() {
+        var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
+        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker() {
+            @Override
+            public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
+                                          Map<String, Object> row, Object fallback) {
+                assertEquals(7, fallback);
+                row.put("saved", fallback);
+                return super.invokeOrDefault(sql, mapping, row, fallback);
+            }
+
+            @Override
+            protected Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> compile(String sql) {
+                return (mapping, args, row) -> (Integer) row.get("saved") + (Integer) row.get("c_age");
+            }
+        });
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, Map.of("c_age", NativeSql.of("custom")));
+        var after = listener.createAfterData(List.of(EventTestEntity.of("first", 7)), context);
+        assertEquals(Integer.valueOf(14), ((EventTestEntity) after.get(0)).getAge());
+    }
+
+    @Test
+    public void builtInParserReadsExtensionsThroughOrmAndKeepsRowsIndependent() {
+        var invoker = JSqlParserSqlExpressionInvoker.createDefault();
+        var mapping = eventMapping(ExtendableEntity.class);
+        for (int age : new int[]{7, 12}) {
+            var before = new ExtendableEntity<>();
+            before.setExtension("age", age);
+            var evaluate = invoker.bind(mapping, before, () -> { throw new AssertionError(); });
+            assertEquals(age, evaluate.apply(NativeSql.of("c_age"), "age"));
+            assertEquals(age, evaluate.apply(NativeSql.of("unsupported()"), "age"));
+        }
+    }
+
+    @Test
+    public void customPropertyReaderControlsBothTheSourceColumnAndFallback() {
+        var before = EventTestEntity.of("first", 1);
+        var custom = mock(ObjectPropertyOperator.class);
+        doReturn(Optional.of(99)).when(custom).getProperty(before, "age");
+        var original = GlobalConfig.getPropertyOperator();
+        try {
+            GlobalConfig.setPropertyOperator(custom);
+            var invoker = JSqlParserSqlExpressionInvoker.createDefault();
+            var evaluate = invoker.bind(eventMapping(), before, () -> Map.of("id", "legacy", "c_age", 1, "age", 1));
+            assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
+            assertEquals("legacy", evaluate.apply(NativeSql.of("id"), "name"));
+            assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
+            assertEquals(99, evaluate.apply(NativeSql.of("age"), "age"));
+            assertEquals(99, evaluate.apply(NativeSql.of("unsupported()"), "age"));
+        } finally {
+            GlobalConfig.setPropertyOperator(original);
+        }
+    }
+
     public static class CountedEntity extends EventTestEntity {
         int ageReads;
         int nameReads;
@@ -92,7 +153,7 @@ public class EntitySubmittedValuesTest {
     @Test
     public void nativeExpressionsOnlyReadVisitedColumnsFromTheOriginalRow() {
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
-        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker());
+        listener.setExpressionInvoker(JSqlParserSqlExpressionInvoker.createDefault());
         var before = new CountedEntity();
         before.setAge(7);
         var columns = new LinkedHashMap<String, Object>();

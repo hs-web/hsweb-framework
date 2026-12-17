@@ -1,5 +1,6 @@
 package org.hswebframework.web.crud.events.expr;
 
+import lombok.RequiredArgsConstructor;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.*;
 import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
@@ -15,11 +16,9 @@ import reactor.function.Function3;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.AbstractMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -31,49 +30,64 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
     // SQL NULL（包括条件的 UNKNOWN）是合法的求值结果，不能与无法推算混淆。
     private static final Object UNRESOLVED = new Object();
 
-    private interface Value extends Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> {
+    @FunctionalInterface
+    private interface Columns {
+        Object read(String key);
     }
 
-    @Override
-    public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
-                                                    Supplier<Map<String, Object>> fullMapping) {
-        // 列节点只调用 getOrDefault。扩展的编译函数若要遍历或修改，仍可得到完整映射。
-        Map<String, Object> row = new AbstractMap<>() {
-            private Map<String, Object> full;
+    private interface Value extends Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> {
+        Object apply(EntityColumnMapping mapping, Object[] args, Columns columns);
 
-            private Map<String, Object> materialize() {
-                if (full == null) full = fullMapping.get();
-                return full;
-            }
+        @Override
+        default Object apply(EntityColumnMapping mapping, Object[] args, Map<String, Object> row) {
+            return apply(mapping, args, key -> row.getOrDefault(key, UNRESOLVED));
+        }
+    }
 
-            @Override
-            public Object getOrDefault(Object key, Object fallback) {
-                if (full != null || !(key instanceof String name)) return materialize().getOrDefault(key, fallback);
-                String property = mapping.getPropertyByColumnName(name).orElse(null);
-                if (property == null) {
-                    if (mapping.getColumnByProperty(name).isEmpty()) {
-                        // 旧映射还包含非持久化属性，不能把未识别的键直接当作空列。
-                        return materialize().getOrDefault(key, fallback);
-                    }
-                    property = name;
+    /**
+     * 只有内置求值器直接执行列节点。自定义子类沿用完整 Map 和原有的调用、编译扩展点。
+     */
+    public static JSqlParserSqlExpressionInvoker createDefault() {
+        return new BuiltIn();
+    }
+
+    private static final class BuiltIn extends JSqlParserSqlExpressionInvoker {
+        @Override
+        public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
+                                                        Supplier<Map<String, Object>> fullMapping) {
+            Columns row = new EntityColumns(mapping, before, fullMapping);
+            return (sql, property) -> {
+                Object value;
+                try {
+                    Value compiled = (Value) expression(sql.getSql());
+                    value = compiled.apply(mapping, sql.getParameters(), row);
+                } catch (ArithmeticException | IllegalArgumentException error) {
+                    value = UNRESOLVED;
                 }
-                return PropertyUtils.getProperty(before, property, mapping).orElse(null);
-            }
+                return value == UNRESOLVED
+                    ? PropertyUtils.getProperty(before, property, mapping).orElse(null)
+                    : value;
+            };
+        }
+    }
 
-            @Override
-            public Set<Entry<String, Object>> entrySet() {
-                return materialize().entrySet();
-            }
+    @RequiredArgsConstructor
+    private static final class EntityColumns implements Columns {
+        private final EntityColumnMapping mapping;
+        private final Object before;
+        private final Supplier<Map<String, Object>> fullMapping;
+        private Map<String, Object> full;
 
-            @Override
-            public Object put(String key, Object value) {
-                return materialize().put(key, value);
+        @Override
+        public Object read(String key) {
+            String property = mapping.getPropertyByColumnName(key).orElse(null);
+            if (property != null || mapping.getColumnByProperty(key).isPresent()) {
+                return PropertyUtils.getProperty(before, property == null ? key : property, mapping).orElse(null);
             }
-        };
-        return (sql, property) -> {
-            Object value = invokeOrDefault(sql, mapping, row, UNRESOLVED);
-            return value == UNRESOLVED ? row.getOrDefault(property, null) : value;
-        };
+            // 旧映射还包含非持久化属性。展开后，已映射列仍由 ORM 读取。
+            if (full == null) full = fullMapping.get();
+            return full.getOrDefault(key, UNRESOLVED);
+        }
     }
 
     @Override
@@ -164,13 +178,13 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
         String key = name;
         String camel = QueryHelperUtils.toHump(key);
         return (mapping, args, row) -> {
-            Object value = row.getOrDefault(key, UNRESOLVED);
+            Object value = row.read(key);
             if (value == null || value instanceof String || value instanceof Number) return value;
 
             var column = mapping.getColumnByName(key).orElse(null);
             if (value == UNRESOLVED) {
                 String property = mapping.getPropertyByColumnName(key).orElse(column == null ? camel : column.getAlias());
-                value = row.getOrDefault(property, UNRESOLVED);
+                value = row.read(property);
             }
             // 比较时使用列的存储值，不对所有字段重跑写入编码器。
             if (column == null) return value instanceof Enum<?> ? UNRESOLVED : value;
