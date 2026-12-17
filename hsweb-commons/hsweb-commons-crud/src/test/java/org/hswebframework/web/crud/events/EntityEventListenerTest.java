@@ -64,6 +64,35 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void prepareKeepsAtomicAssignmentsAndCanEditOrdinaryColumns() {
+        EventTestEntity entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity)
+            .then(Mono.defer(() -> reactiveRepository.createUpdate()
+                .setIfNull(EventTestEntity::getName, "new")
+                .increment(EventTestEntity::getAge, 2)
+                .where("id", entity.getId()).execute()))
+            .then(Mono.defer(() -> reactiveRepository.findById(entity.getId())))
+            .as(StepVerifier::create)
+            .assertNext(row -> {
+                assertEquals("old", row.getName());
+                assertEquals(Integer.valueOf(9), row.getAge());
+            })
+            .verifyComplete();
+
+        reactiveRepository.createUpdate()
+            .set("name", "prepare-xx")
+            .increment("age", 1)
+            .where("id", entity.getId()).execute()
+            .then(reactiveRepository.findById(entity.getId()))
+            .as(StepVerifier::create)
+            .assertNext(row -> {
+                assertEquals("prepare-0", row.getName());
+                assertEquals(Integer.valueOf(10), row.getAge());
+            })
+            .verifyComplete();
+    }
+
+    @Test
     public void testPrepareModifySetNull() {
         EventTestEntity entity = EventTestEntity.of("prepare-setNull", 20);
         reactiveRepository

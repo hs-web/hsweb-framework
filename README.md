@@ -136,6 +136,8 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ## 实体部分更新事件
 
+使用 EasyORM 的 `setIfNull`、`increment` 时，`submittedValues` 保留原始表达式，`after` 按每行旧值推算。prepare 仍可修改普通字段，表达式列保留数据库原子更新。并发修改、数据库转换或触发器可能使实际结果与事件预期值不同。
+
 `hsweb-commons-crud` 的 prepare / before / after 修改事件通过 `submittedValues` 提供只读的原始提交快照，保留显式 null 和虚拟属性；`before` / `after` 仍表示映射列视图。`Extendable.extensions()` 返回 null 时按空扩展处理，普通提交字段仍保留在快照中。该语义同样适用于未启用动态字段的实体更新，不改变原有事件启用规则或事务边界。
 
 ## 查询操作上下文

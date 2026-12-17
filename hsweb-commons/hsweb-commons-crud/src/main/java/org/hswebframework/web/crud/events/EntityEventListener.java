@@ -17,6 +17,8 @@ import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.mapping.events.ReactiveResultHolder;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
+import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
+import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
 import org.hswebframework.web.api.crud.entity.Entity;
 import org.hswebframework.web.bean.FastBeanCopier;
 import org.hswebframework.web.event.AsyncEvent;
@@ -210,6 +212,10 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
 
                 Object value = entry.getValue();
+                if (value instanceof UpdateAssignments.Expression expression) {
+                    projectExpression(old, data, mapping, column, expression);
+                    continue;
+                }
 
                 //set null
                 if (value instanceof NullValue) {
@@ -234,6 +240,13 @@ public class EntityEventListener implements EventListener, Ordered {
             newValues.add(data);
         }
         return newValues;
+    }
+
+    private static void projectExpression(Object before, Object after, EntityColumnMapping mapping,
+                                          RDBColumnMetadata column, UpdateAssignments.Expression expression) {
+        String property = column.getAlias();
+        Object current = PropertyUtils.getProperty(before, property, mapping).orElse(null);
+        PropertyUtils.setProperty(after, property, expression.apply(current), mapping);
     }
 
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
@@ -308,13 +321,26 @@ public class EntityEventListener implements EventListener, Ordered {
         Map<String, Object> instance = ctx
                 .get(MappingContextKeys.updateColumnInstance)
                 .orElse(null);
-        if (before.size() != 1 || after.size() != 1 || instance == null) {
-            //不支持一次性更新多条数据时设置.
+        if (instance == null || before.size() != after.size()) {
             return;
         }
         EntityColumnMapping mapping = ctx
                 .get(MappingContextKeys.columnMapping)
                 .orElseThrow(UnsupportedOperationException::new);
+
+        // prepare 可以编辑普通字段，表达式列在后续事件中仍应反映数据库将执行的操作。
+        instance.forEach((name, value) -> {
+            if (value instanceof UpdateAssignments.Expression expression) {
+                mapping.getColumnByName(name).ifPresent(column -> {
+                    for (int i = 0; i < before.size(); i++) {
+                        projectExpression(before.get(i), after.get(i), mapping, column, expression);
+                    }
+                });
+            }
+        });
+        if (before.size() != 1) {
+            return;
+        }
 
         Object afterEntity = after.get(0);
         Object beforeEntity = before.get(0);
@@ -344,8 +370,8 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
             }
 
-            //按sql更新 忽略
-            if (origin instanceof NativeSql) {
+            // 事件中的预期值不能替代数据库按当前列值执行的表达式。
+            if (isExpression(origin)) {
                 continue;
             }
             //设置新的值
@@ -359,7 +385,7 @@ public class EntityEventListener implements EventListener, Ordered {
         if (operator != null && MapUtils.isNotEmpty(copy)) {
             for (Map.Entry<String, Object> entry : copy.entrySet()) {
                 Object val = entry.getValue();
-                if (val instanceof NullValue || val instanceof NativeSql) {
+                if (val instanceof NullValue || isExpression(val)) {
                     continue;
                 }
                 operator.excludes(entry.getKey());
@@ -367,6 +393,10 @@ public class EntityEventListener implements EventListener, Ordered {
 
         }
 
+    }
+
+    private static boolean isExpression(Object value) {
+        return value instanceof NativeSql || value instanceof UpdateAssignments.Expression;
     }
 
     // 阻塞式更新

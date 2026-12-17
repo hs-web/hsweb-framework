@@ -1,11 +1,16 @@
 package org.hswebframework.web.crud.events;
 
 import org.hswebframework.ezorm.rdb.events.EventContext;
+import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.SyncRepository;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingContextKeys;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
+import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
+import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
+import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.hswebframework.web.api.crud.entity.ExtendableEntity;
+import org.hswebframework.web.crud.entity.EventTestEntity;
 import org.hswebframework.web.event.GenericsPayloadApplicationEvent;
 import org.junit.Test;
 
@@ -19,6 +24,47 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 public class EntitySubmittedValuesTest {
+    @Test
+    public void projectExpressionsPerRowAndKeepPhysicalAssignmentsOnPrepare() {
+        var table = new H2SchemaMetadata("PUBLIC").newTable("events");
+        var mapping = new DefaultEntityColumnMapping(table, EventTestEntity.class);
+        for (String property : List.of("name", "age")) {
+            var column = new RDBColumnMetadata();
+            column.setName("c_" + property);
+            column.setAlias(property);
+            table.addColumn(column);
+            mapping.addMapping(column.getName(), property);
+        }
+        var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
+        var assignments = Map.<String, Object>of("c_name", new UpdateAssignments.IfNull("new"),
+                                                "c_age", new UpdateAssignments.Increment(2));
+        var columns = new LinkedHashMap<>(assignments);
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, mapping)
+            .set(MappingContextKeys.updateColumnInstance, columns);
+        List<Object> before = List.of(EventTestEntity.of("old", 7), EventTestEntity.of(null, null));
+        var after = listener.createAfterData(before, context);
+        var first = (EventTestEntity) after.get(0);
+        var second = (EventTestEntity) after.get(1);
+        assertEquals("old", first.getName());
+        assertEquals(Integer.valueOf(9), first.getAge());
+        assertEquals("new", second.getName());
+        assertNull(second.getAge());
+        assertEquals(assignments, listener.submittedValues(context));
+
+        // 即使 prepare 修改了实体，更新仍使用数据库当前值，不追加别名赋值。
+        first.setAge(100);
+        listener.prepareUpdateInstance(before.subList(0, 1), after.subList(0, 1), context);
+        assertEquals(Integer.valueOf(9), first.getAge());
+        first.setAge(null);
+        second.setName("edited");
+        listener.prepareUpdateInstance(before, after, context);
+        assertEquals(Integer.valueOf(9), first.getAge());
+        assertEquals("new", second.getName());
+        assertEquals(assignments, columns);
+        assertEquals(Integer.valueOf(7), ((EventTestEntity) before.get(0)).getAge());
+    }
+
     @Test
     public void testNullableExtensionsDoNotBreakOrdinaryModifyEvent() {
         DefaultEntityEventListenerConfigure configure = new DefaultEntityEventListenerConfigure();
