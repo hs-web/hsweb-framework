@@ -4,6 +4,8 @@ import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 
 import java.util.Map;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 @FunctionalInterface
 public interface SqlExpressionInvoker {
@@ -20,4 +22,13 @@ public interface SqlExpressionInvoker {
         return value == null ? fallback : value;
     }
 
+    /**
+     * 在首次遇到表达式时绑定一行写前数据。默认实现为同一行的所有赋值共享完整映射。
+     * 返回的函数接收表达式和目标属性名，不应跨行复用。
+     */
+    default BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
+                                                      Supplier<Map<String, Object>> fullMapping) {
+        Map<String, Object> row = fullMapping.get();
+        return (sql, property) -> invokeOrDefault(sql, mapping, row, row.get(property));
+    }
 }

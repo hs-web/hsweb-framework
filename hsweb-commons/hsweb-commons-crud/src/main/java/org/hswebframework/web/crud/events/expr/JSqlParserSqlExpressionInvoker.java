@@ -9,14 +9,19 @@ import org.apache.commons.lang3.StringUtils;
 import org.hswebframework.ezorm.rdb.codec.BooleanValueCodec;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
+import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
 import org.hswebframework.web.crud.query.QueryHelperUtils;
 import reactor.function.Function3;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.AbstractMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 /**
  * 基于写前行推算 NativeSql 赋值。仅编译支持的标量表达式，不执行 SQL。
@@ -27,6 +32,48 @@ public class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker
     private static final Object UNRESOLVED = new Object();
 
     private interface Value extends Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> {
+    }
+
+    @Override
+    public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
+                                                    Supplier<Map<String, Object>> fullMapping) {
+        // 列节点只调用 getOrDefault。扩展的编译函数若要遍历或修改，仍可得到完整映射。
+        Map<String, Object> row = new AbstractMap<>() {
+            private Map<String, Object> full;
+
+            private Map<String, Object> materialize() {
+                if (full == null) full = fullMapping.get();
+                return full;
+            }
+
+            @Override
+            public Object getOrDefault(Object key, Object fallback) {
+                if (full != null || !(key instanceof String name)) return materialize().getOrDefault(key, fallback);
+                String property = mapping.getPropertyByColumnName(name).orElse(null);
+                if (property == null) {
+                    if (mapping.getColumnByProperty(name).isEmpty()) {
+                        // 旧映射还包含非持久化属性，不能把未识别的键直接当作空列。
+                        return materialize().getOrDefault(key, fallback);
+                    }
+                    property = name;
+                }
+                return PropertyUtils.getProperty(before, property, mapping).orElse(null);
+            }
+
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                return materialize().entrySet();
+            }
+
+            @Override
+            public Object put(String key, Object value) {
+                return materialize().put(key, value);
+            }
+        };
+        return (sql, property) -> {
+            Object value = invokeOrDefault(sql, mapping, row, UNRESOLVED);
+            return value == UNRESOLVED ? row.getOrDefault(property, null) : value;
+        };
     }
 
     @Override

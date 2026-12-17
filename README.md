@@ -144,6 +144,8 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 默认求值器按本模块声明的 JSqlParser 4.6 编译，应用覆盖到不兼容的主版本可能出现链接错误。支持 `%` 和 `MOD` 取余，`REPLACE` 的查找串为空时保留输入。除数为零或无法跨数据库确定的整数除法结果保留旧值。
 
+事件保留独立的 after 实体。内置求值器从同一行的 before 按需读取已映射的列，不读取未命中分支的额外字段。未识别的键可能对应非持久化属性，首次遇到时才展开完整映射。自定义求值器和显式 SpEL 仍按行共享包含列名、属性名和已映射空值的可变 Map，无需实现新的 `bind` 默认方法。
+
 自定义 `SqlExpressionInvoker` Bean 优先。显式注册的 `SpelSqlExpressionInvoker` 和只实现 `invoke` 的扩展使用接口默认方法。每次求值只调用一次 `invoke`，返回 null 时事件字段保留旧值，即使 SpEL 成功算出 null。明确清空字段使用 `setNull`。默认 JSqlParser 能区分 SQL NULL 和无法推算的结果，不会自动回退到 SpEL。
 
 事件值按写前数据推算，实际结果还可能受数据库排序规则、精度、时区和并发状态影响。

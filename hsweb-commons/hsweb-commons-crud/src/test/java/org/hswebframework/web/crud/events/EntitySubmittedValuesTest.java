@@ -12,6 +12,7 @@ import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.hswebframework.web.api.crud.entity.ExtendableEntity;
 import org.hswebframework.web.crud.entity.EventTestEntity;
+import org.hswebframework.web.crud.events.expr.JSqlParserSqlExpressionInvoker;
 import org.hswebframework.web.event.GenericsPayloadApplicationEvent;
 import org.junit.Test;
 
@@ -26,8 +27,12 @@ import static org.mockito.Mockito.mock;
 
 public class EntitySubmittedValuesTest {
     private DefaultEntityColumnMapping eventMapping() {
+        return eventMapping(EventTestEntity.class);
+    }
+
+    private DefaultEntityColumnMapping eventMapping(Class<?> type) {
         var table = new H2SchemaMetadata("PUBLIC").newTable("events");
-        var mapping = new DefaultEntityColumnMapping(table, EventTestEntity.class);
+        var mapping = new DefaultEntityColumnMapping(table, type);
         for (String property : List.of("name", "age")) {
             var column = new RDBColumnMetadata();
             column.setName("c_" + property);
@@ -36,6 +41,86 @@ public class EntitySubmittedValuesTest {
             mapping.addMapping(column.getName(), property);
         }
         return mapping;
+    }
+
+    @Test
+    public void customInvokerSharesOneCompleteMutableMappingPerRow() {
+        var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
+        listener.setExpressionInvoker((sql, mapping, row) -> {
+            assertTrue(row.keySet().containsAll(List.of("name", "c_name", "age", "c_age", "id")));
+            assertNull(row.get("c_name"));
+            if (sql.getSql().equals("first")) {
+                assertNull(row.put("saved", row.get("age")));
+                return "updated";
+            }
+            assertEquals(row.get("age"), row.get("saved"));
+            return (Integer) row.get("saved") + 1;
+        });
+        var columns = new LinkedHashMap<String, Object>();
+        columns.put("c_name", NativeSql.of("first"));
+        columns.put("c_age", NativeSql.of("second"));
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, columns);
+        var first = EventTestEntity.of(null, 7);
+        var second = EventTestEntity.of(null, 12);
+        first.setId("first");
+        second.setId("second");
+        var after = listener.createAfterData(List.of(first, second), context);
+        assertEquals("updated", ((EventTestEntity) after.get(0)).getName());
+        assertEquals(Integer.valueOf(8), ((EventTestEntity) after.get(0)).getAge());
+        assertEquals(Integer.valueOf(13), ((EventTestEntity) after.get(1)).getAge());
+    }
+
+    public static class CountedEntity extends EventTestEntity {
+        int ageReads;
+        int nameReads;
+
+        @Override
+        public Integer getAge() {
+            ageReads++;
+            return super.getAge();
+        }
+
+        @Override
+        public String getName() {
+            nameReads++;
+            return super.getName();
+        }
+    }
+
+    @Test
+    public void nativeExpressionsOnlyReadVisitedColumnsFromTheOriginalRow() {
+        var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
+        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker());
+        var before = new CountedEntity();
+        before.setAge(7);
+        var columns = new LinkedHashMap<String, Object>();
+        columns.put("c_name", NativeSql.of("?", "new"));
+        columns.put("c_age", NativeSql.of("case when c_name is null then null else age end"));
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping(CountedEntity.class))
+            .set(MappingContextKeys.updateColumnInstance, columns);
+        var after = (CountedEntity) listener.createAfterData(List.of(before), context).get(0);
+        assertEquals("new", after.getName());
+        assertNull(after.getAge());
+        // 独立的 after 副本读取各属性一次，只有命中的条件再读取一次 name。
+        assertEquals(1, before.ageReads);
+        assertEquals(2, before.nameReads);
+
+        columns.put("c_age", NativeSql.of("unknown_function(age)"));
+        after = (CountedEntity) listener.createAfterData(List.of(before), context).get(0);
+        assertEquals(Integer.valueOf(7), after.getAge());
+        assertEquals(3, before.ageReads);
+        assertEquals(3, before.nameReads);
+
+        // 老版本映射包含未声明为列的属性，真正缺失的键也不能当作 SQL NULL。
+        before.setId("legacy");
+        columns.put("c_name", NativeSql.of("coalesce(id, 'missing')"));
+        columns.put("c_age", NativeSql.of("coalesce(missing_column, 0)"));
+        after = (CountedEntity) listener.createAfterData(List.of(before), context).get(0);
+        assertEquals("legacy", after.getName());
+        assertEquals(Integer.valueOf(7), after.getAge());
     }
 
     @Test

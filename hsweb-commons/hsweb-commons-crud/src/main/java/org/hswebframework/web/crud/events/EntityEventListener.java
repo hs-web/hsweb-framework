@@ -205,7 +205,7 @@ public class EntityEventListener implements EventListener, Ordered {
 
         Map<String, Object[]> projected = null;
         for (Object old : olds) {
-            Map<String, Object> oldMap = null;
+            BiFunction<NativeSql, String, Object> evaluate = null;
             Object data = FastBeanCopier.copy(old, mapping.newInstance());
             for (Map.Entry<String, Object> entry : columns.entrySet()) {
 
@@ -221,10 +221,12 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
                 //原生sql
                 if (value instanceof NativeSql sql) {
-                    if (oldMap == null) oldMap = createFullMapping(old, mapping);
-                    Object current = oldMap.get(column.getAlias());
-                    value = expressionInvoker == null ? current
-                        : expressionInvoker.invokeOrDefault(sql, mapping, oldMap, current);
+                    if (evaluate == null && expressionInvoker != null) {
+                        evaluate = expressionInvoker.bind(mapping, old, () -> createFullMapping(old, mapping));
+                    }
+                    value = evaluate == null
+                        ? PropertyUtils.getProperty(old, column.getAlias(), mapping).orElse(null)
+                        : evaluate.apply(sql, column.getAlias());
                     // 只保存 prepare 需要恢复的列，避免重复调用自定义求值器。
                     if (newValues.isEmpty() && projected == null) {
                         boolean prepare = isEnabled(mapping.getEntityType(), EntityEventType.modify, EntityEventPhase.prepare);
