@@ -16,6 +16,20 @@ class SpelSqlExpressionInvokerTest {
 
 
     @Test
+    void separatesSqlNullFromUnsupportedSyntaxAndRebindsCachedParameters() {
+        var invoker = new SpelSqlExpressionInvoker();
+        var mapping = Mockito.mock(EntityColumnMapping.class);
+        var row = Map.<String, Object>of("age", 7);
+        assertNull(invoker.invokeOrDefault(NativeSql.of("null"), mapping, row, 7));
+        var unsupported = NativeSql.of("case when age > 0 then 1 else 0 end");
+        assertEquals(7, invoker.invokeOrDefault(unsupported, mapping, row, 7));
+        assertNull(invoker.invoke(unsupported, mapping, row));
+        String sql = "coalesce(age + ?, ?)";
+        assertEquals(9, invoker.invoke(NativeSql.of(sql, 2, 10), mapping, row));
+        assertEquals(13, invoker.invoke(NativeSql.of(sql, 3, 13), mapping, Collections.emptyMap()));
+    }
+
+    @Test
     void test() {
         SpelSqlExpressionInvoker invoker = new SpelSqlExpressionInvoker();
 

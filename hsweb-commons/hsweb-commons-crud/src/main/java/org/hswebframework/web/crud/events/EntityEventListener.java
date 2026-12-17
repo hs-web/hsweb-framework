@@ -47,6 +47,7 @@ public class EntityEventListener implements EventListener, Ordered {
     // 原子列按旧值计算，排除列保留旧值。旧 ORM 的普通更新没有这个可选键。
     static final ContextKey<Map<String, UnaryOperator<Object>>> updateExpressions =
             ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
+    private static final ContextKey<Map<String, Object[]>> nativeValues = ContextKey.of("entityNativeValues");
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
 
     private final ApplicationEventPublisher eventPublisher;
@@ -202,6 +203,7 @@ public class EntityEventListener implements EventListener, Ordered {
                 .get(MappingContextKeys.updateColumnInstance)
                 .orElse(Collections.emptyMap());
 
+        Map<String, Object[]> projected = null;
         for (Object old : olds) {
             Map<String, Object> oldMap = null;
             Object data = FastBeanCopier.copy(old, mapping.newInstance());
@@ -218,13 +220,18 @@ public class EntityEventListener implements EventListener, Ordered {
                     value = null;
                 }
                 //原生sql
-                if (value instanceof NativeSql) {
-                    value = expressionInvoker == null ? null : expressionInvoker.invoke(
-                            ((NativeSql) value),
-                            mapping,
-                            oldMap == null ? oldMap = createFullMapping(old, mapping) : oldMap);
-                    if (value == null) {
-                        continue;
+                if (value instanceof NativeSql sql) {
+                    if (oldMap == null) oldMap = createFullMapping(old, mapping);
+                    Object current = oldMap.get(column.getAlias());
+                    value = expressionInvoker == null ? current
+                        : expressionInvoker.invokeOrDefault(sql, mapping, oldMap, current);
+                    // 只保存 prepare 需要恢复的列，避免重复调用自定义求值器。
+                    if (newValues.isEmpty() && projected == null) {
+                        boolean prepare = isEnabled(mapping.getEntityType(), EntityEventType.modify, EntityEventPhase.prepare);
+                        if (prepare) projected = new HashMap<>();
+                    }
+                    if (projected != null) {
+                        projected.computeIfAbsent(column.getAlias(), key -> new Object[olds.size()])[newValues.size()] = value;
                     }
                 }
 
@@ -235,6 +242,7 @@ public class EntityEventListener implements EventListener, Ordered {
             }
             newValues.add(data);
         }
+        if (projected != null && !projected.isEmpty()) context.set(nativeValues, projected);
         projectExpressions(olds, newValues, mapping, context);
         return newValues;
     }
@@ -330,6 +338,11 @@ public class EntityEventListener implements EventListener, Ordered {
                 .orElseThrow(UnsupportedOperationException::new);
 
         // prepare 只能回填普通字段，后续事件仍按只读规则展示原子列和排除列。
+        ctx.get(nativeValues).ifPresent(columns -> columns.forEach((property, values) -> {
+            for (int i = 0; i < after.size(); i++) {
+                PropertyUtils.setProperty(after.get(i), property, values[i], mapping);
+            }
+        }));
         projectExpressions(before, after, mapping, ctx);
         if (before.size() != 1) {
             return;

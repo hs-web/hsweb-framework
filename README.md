@@ -138,6 +138,8 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。单行更新在原赋值键上回填普通字段，避免属性名和物理列名重复。实体更新保留 prepare 结果需要配套的 EasyORM。
 
+使用 `NativeSql` 时，默认求值器按参数顺序和每行旧值推算 SpEL 支持的表达式。求值成功的空值会清空事件字段，无法求值时保留旧值。prepare 不会改写原生表达式及其预期值。自定义 `SqlExpressionInvoker` 仍可只实现 `invoke`，其返回的 null 表示无法推算。需要明确置空时优先用 `setNull`。
+
 普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。
 
 使用 EasyORM 的 `setIfNull`、`increment` 时，`submittedValues` 从 ORM 的提交快照保留原始表达式及显式提交后排除的值。`after` 只对有效赋值按每行旧值推算。prepare 可修改普通字段。排除列保留旧值，表达式列保留数据库原子更新。并发修改、数据库转换或触发器可能使实际结果与事件预期值不同。

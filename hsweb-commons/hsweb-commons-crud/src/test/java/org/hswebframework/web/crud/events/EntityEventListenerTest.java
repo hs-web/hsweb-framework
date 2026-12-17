@@ -220,6 +220,25 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void prepareCannotReplaceNativeSqlAndParametersKeepTheirOrder() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        reactiveRepository.createUpdate()
+            .set("name", "prepare-direct")
+            .set("age", NativeSql.of("coalesce(age + ?, ?)", 2, 10))
+            .where("id", entity.getId()).execute().block();
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(9), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
+
+        reactiveRepository.createUpdate().set("age", NativeSql.of("null"))
+            .where("id", entity.getId()).execute().block();
+        assertNull(reactiveRepository.findById(entity.getId()).block().getAge());
+        assertNull(listener.lastModifiedAge);
+    }
+
+    @Test
     public void testUpdateNative() {
         EventTestEntity entity = EventTestEntity.of("test-update-native", null);
         reactiveRepository
@@ -240,6 +259,8 @@ public class EntityEventListenerTest {
             .verifyComplete();
 
         Assert.assertEquals(1, listener.modified.getAndSet(0));
+        assertEquals(Integer.valueOf(10), listener.lastModifiedAge);
+        assertEquals(listener.lastModifiedAge, reactiveRepository.findById(entity.getId()).block().getAge());
 
     }
 

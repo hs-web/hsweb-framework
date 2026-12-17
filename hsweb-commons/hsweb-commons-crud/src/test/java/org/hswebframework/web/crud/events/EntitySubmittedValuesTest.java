@@ -7,6 +7,7 @@ import org.hswebframework.ezorm.rdb.mapping.SyncRepository;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingContextKeys;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
+import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
 import org.hswebframework.web.api.crud.entity.ExtendableEntity;
@@ -35,6 +36,30 @@ public class EntitySubmittedValuesTest {
             mapping.addMapping(column.getName(), property);
         }
         return mapping;
+    }
+
+    @Test
+    public void prepareRetainsPerRowNativeValuesWithoutInvokingTheEvaluatorAgain() {
+        var config = new DefaultEntityEventListenerConfigure();
+        config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
+        var listener = new EntityEventListener(event -> {}, config);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        listener.setExpressionInvoker((sql, mapping, row) -> {
+            calls.incrementAndGet();
+            return "first".equals(row.get("name")) ? 9 : null;
+        });
+        var columns = new LinkedHashMap<String, Object>();
+        columns.put("c_age", NativeSql.of("c_age+2"));
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, columns);
+        List<Object> before = List.of(EventTestEntity.of("first", 7), EventTestEntity.of("second", 12));
+        var after = listener.createAfterData(before, context);
+        after.forEach(item -> ((EventTestEntity) item).setAge(90));
+        listener.prepareUpdateInstance(before, after, context);
+        assertEquals(Integer.valueOf(9), ((EventTestEntity) after.get(0)).getAge());
+        assertEquals(Integer.valueOf(12), ((EventTestEntity) after.get(1)).getAge());
+        assertEquals(2, calls.get());
     }
 
     @Test
