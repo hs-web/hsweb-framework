@@ -91,11 +91,11 @@ public class JSqlParserSqlExpressionInvokerTest {
     @Test
     public void shortCircuitPreservesParameterPositionsAndDoesNotCaptureValues() {
         String sql = "case code when ? then '?' when ? then coalesce(?, 1/0) else ? end";
-        var compiled = invoker.expression(sql);
         assertEquals("?", invoker.invoke(NativeSql.of(sql, 1, 2, 3, 4), mapping, Map.of("code", 1)));
         assertEquals(7, invoker.invoke(NativeSql.of(sql, 1, 2, 7, 4), mapping, Map.of("code", 2L)));
         assertEquals(8, invoker.invoke(NativeSql.of(sql, 1, 2, 7, 8), mapping, Map.of("code", 3)));
-        assertSame(compiled, invoker.expression(sql));
+        var bound = invoker.bind(mapping, new Object(), () -> Map.of("code", 2));
+        assertEquals(9, bound.apply(NativeSql.of(sql, 1, 2, 9, 4), "code"));
         assertEquals("?", evaluate("coalesce('?', ?)", 9));
         assertEquals("it's", evaluate("'it''s'"));
     }

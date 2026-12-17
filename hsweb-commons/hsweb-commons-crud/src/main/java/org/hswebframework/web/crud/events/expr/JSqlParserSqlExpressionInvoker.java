@@ -11,8 +11,9 @@ import org.hswebframework.ezorm.rdb.codec.BooleanValueCodec;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
+import org.hswebframework.web.crud.events.SqlExpressionInvoker;
 import org.hswebframework.web.crud.query.QueryHelperUtils;
-import reactor.function.Function3;
+import org.springframework.util.ConcurrentLruCache;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -24,9 +25,9 @@ import java.util.function.Supplier;
 
 /**
  * 基于写前行推算 NativeSql 赋值。仅编译支持的标量表达式，不执行 SQL。
- * 自定义求值时实现 {@link org.hswebframework.web.crud.events.SqlExpressionInvoker} 并委托给此类。
+ * 自定义求值时实现 {@link SqlExpressionInvoker} 并委托给此类。
  */
-public final class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
+public final class JSqlParserSqlExpressionInvoker implements SqlExpressionInvoker {
 
     // SQL NULL（包括条件的 UNKNOWN）是合法的求值结果，不能与无法推算混淆。
     private static final Object UNRESOLVED = new Object();
@@ -36,32 +37,20 @@ public final class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionI
         Object read(String key);
     }
 
-    private interface Value extends Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> {
+    @FunctionalInterface
+    private interface Value {
         Object apply(EntityColumnMapping mapping, Object[] args, Columns columns);
-
-        @Override
-        default Object apply(EntityColumnMapping mapping, Object[] args, Map<String, Object> row) {
-            return apply(mapping, args, key -> row.getOrDefault(key, UNRESOLVED));
-        }
     }
 
-    /** 保留已有调用入口，等价于直接构造。 */
-    public static JSqlParserSqlExpressionInvoker createDefault() {
-        return new JSqlParserSqlExpressionInvoker();
-    }
+    private final ConcurrentLruCache<String, Value> compiled =
+        AbstractSqlExpressionInvoker.expressionCache(JSqlParserSqlExpressionInvoker::compile);
 
     @Override
     public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
                                                     Supplier<Map<String, Object>> fullMapping) {
         Columns row = new EntityColumns(mapping, before, fullMapping);
         return (sql, property) -> {
-            Object value;
-            try {
-                Value compiled = (Value) expression(sql.getSql());
-                value = compiled.apply(mapping, sql.getParameters(), row);
-            } catch (ArithmeticException | IllegalArgumentException error) {
-                value = UNRESOLVED;
-            }
+            Object value = evaluate(sql, mapping, row);
             return value == UNRESOLVED
                 ? PropertyUtils.getProperty(before, property, mapping).orElse(null)
                 : value;
@@ -95,16 +84,19 @@ public final class JSqlParserSqlExpressionInvoker extends AbstractSqlExpressionI
     @Override
     public Object invokeOrDefault(NativeSql sql, EntityColumnMapping mapping,
                                   Map<String, Object> row, Object fallback) {
+        Object value = evaluate(sql, mapping, key -> row.getOrDefault(key, UNRESOLVED));
+        return value == UNRESOLVED ? fallback : value;
+    }
+
+    private Object evaluate(NativeSql sql, EntityColumnMapping mapping, Columns row) {
         try {
-            Object result = super.invoke(sql, mapping, row);
-            return result == UNRESOLVED ? fallback : result;
+            return compiled.get(sql.getSql()).apply(mapping, sql.getParameters(), row);
         } catch (ArithmeticException | IllegalArgumentException error) {
-            return fallback;
+            return UNRESOLVED;
         }
     }
 
-    @Override
-    protected Function3<EntityColumnMapping, Object[], Map<String, Object>, Object> compile(String sql) {
+    private static Value compile(String sql) {
         try {
             return compile(CCJSqlParserUtil.parseExpression(sql, false));
         } catch (JSQLParserException | RuntimeException error) {

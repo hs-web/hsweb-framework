@@ -147,21 +147,20 @@ public class EntitySubmittedValuesTest {
         var original = GlobalConfig.getPropertyOperator();
         try {
             GlobalConfig.setPropertyOperator(custom);
-            for (var invoker : List.of(new JSqlParserSqlExpressionInvoker(), JSqlParserSqlExpressionInvoker.createDefault())) {
-                var copies = new AtomicInteger();
-                var evaluate = invoker.bind(eventMapping(), before, () -> {
-                    copies.incrementAndGet();
-                    return Map.of("id", "legacy", "c_age", 1, "age", 1);
-                });
-                assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
-                assertEquals(99, evaluate.apply(NativeSql.of("unsupported()"), "age"));
-                assertNull(evaluate.apply(NativeSql.of("null"), "age"));
-                assertEquals(0, copies.get());
-                assertEquals("legacy", evaluate.apply(NativeSql.of("id"), "name"));
-                assertEquals(99, evaluate.apply(NativeSql.of("age"), "age"));
-                assertEquals(99, evaluate.apply(NativeSql.of("missing"), "age"));
-                assertEquals(1, copies.get());
-            }
+            var invoker = new JSqlParserSqlExpressionInvoker();
+            var copies = new AtomicInteger();
+            var evaluate = invoker.bind(eventMapping(), before, () -> {
+                copies.incrementAndGet();
+                return Map.of("id", "legacy", "c_age", 1, "age", 1);
+            });
+            assertEquals(99, evaluate.apply(NativeSql.of("c_age"), "age"));
+            assertEquals(99, evaluate.apply(NativeSql.of("unsupported()"), "age"));
+            assertNull(evaluate.apply(NativeSql.of("null"), "age"));
+            assertEquals(0, copies.get());
+            assertEquals("legacy", evaluate.apply(NativeSql.of("id"), "name"));
+            assertEquals(99, evaluate.apply(NativeSql.of("age"), "age"));
+            assertEquals(99, evaluate.apply(NativeSql.of("missing"), "age"));
+            assertEquals(1, copies.get());
         } finally {
             GlobalConfig.setPropertyOperator(original);
         }
