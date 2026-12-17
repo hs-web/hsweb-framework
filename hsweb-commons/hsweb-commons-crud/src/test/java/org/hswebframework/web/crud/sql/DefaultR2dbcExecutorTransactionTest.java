@@ -5,6 +5,7 @@ import io.r2dbc.pool.ConnectionPoolConfiguration;
 import io.r2dbc.spi.ConnectionFactories;
 import io.r2dbc.spi.R2dbcException;
 import org.hswebframework.ezorm.rdb.executor.DefaultBatchSqlRequest;
+import org.hswebframework.ezorm.rdb.executor.EmptySqlRequest;
 import org.hswebframework.ezorm.rdb.executor.SqlRequest;
 import org.hswebframework.ezorm.rdb.executor.SqlRequests;
 import org.hswebframework.ezorm.rdb.executor.reactive.ReactiveSqlExecutor;
@@ -12,6 +13,7 @@ import org.hswebframework.web.api.crud.entity.TransactionManagers;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.reactivestreams.Publisher;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.r2dbc.connection.R2dbcTransactionManager;
@@ -80,44 +82,75 @@ public class DefaultR2dbcExecutorTransactionTest {
 
     @Test
     public void standaloneUpdatesUseAutoCommitAndKeepAffectedRows() {
-        Mono<Integer> change = executor.updateSingle(UPDATE);
+        Mono<Integer> change = executor.update(UPDATE);
         assertEquals(Integer.valueOf(1), change.block(TIMEOUT));
         assertEquals(Integer.valueOf(1), change.block(TIMEOUT));
-        assertEquals(Integer.valueOf(0), executor.updateSingle(SqlRequests.of("update tx_test set n=5 where id=2")).block(TIMEOUT));
-        assertConstraintFailure(executor.updateSingle(INVALID));
+        assertEquals(Integer.valueOf(0), executor.update(SqlRequests.of("update tx_test set n=5 where id=2")).block(TIMEOUT));
+        assertEquals(Integer.valueOf(0), executor.update(EmptySqlRequest.INSTANCE).block(TIMEOUT));
+        assertConstraintFailure(executor.update(INVALID));
         assertValue(2, 0);
     }
 
     @Test
     public void joinsCallerTransactionOnCommitAndRollback() {
-        transaction.transactional(executor.update(UPDATE).then(executor.updateSingle(UPDATE))).block(TIMEOUT);
+        transaction.transactional(executor.update(Mono.just(UPDATE)).then(executor.update(UPDATE))).block(TIMEOUT);
         assertValue(2, 1);
 
         IllegalStateException failure = new IllegalStateException("caller failed");
-        transaction.transactional(executor.updateSingle(UPDATE).then(executor.update(UPDATE)).then(Mono.error(failure)))
+        transaction.transactional(executor.update(UPDATE).then(executor.update(Mono.just(UPDATE))).then(Mono.error(failure)))
                    .as(StepVerifier::create).expectErrorMatches(error -> error == failure).verify(TIMEOUT);
         assertValue(2, 2);
     }
 
     @Test
     public void cancellationAfterUpdateRollsBackCallerTransaction() {
-        transaction.transactional(executor.updateSingle(UPDATE).concatWith(Mono.never()))
+        transaction.transactional(executor.update(UPDATE).concatWith(Mono.never()))
                    .as(StepVerifier::create).expectNext(1).thenCancel().verify(TIMEOUT);
         assertValue(0, 1);
     }
 
     @Test
-    public void batchAndPublisherKeepTheirTransaction() {
+    public void directBatchIsAtomicAndJoinsCallerTransaction() {
+        SqlRequest invalidBatch = DefaultBatchSqlRequest.of(UPDATE.getSql()).addBatch(INVALID);
+        assertConstraintFailure(executor.update(invalidBatch));
+        assertValue(0, 1);
+
+        SqlRequest batch = DefaultBatchSqlRequest.of(UPDATE.getSql()).addBatch(UPDATE);
+        assertEquals(Integer.valueOf(2), executor.update(batch).block(TIMEOUT));
+        assertValue(2, 2);
+        transaction.transactional(executor.update(batch).then(executor.update(INVALID)))
+                   .as(StepVerifier::create).expectError(R2dbcException.class).verify(TIMEOUT);
+        assertValue(2, 3);
+    }
+
+    @Test
+    public void manuallyCreatedExecutorKeepsItsPublisherTransaction() {
+        DefaultR2dbcExecutor standalone = new DefaultR2dbcExecutor() {
+            @Override
+            public Mono<Integer> update(Publisher<SqlRequest> requests) {
+                return transaction.transactional(super.update(requests));
+            }
+        };
+        standalone.setDefaultFactory(context.getBean(ConnectionPool.class));
+        assertConstraintFailure(standalone.update(DefaultBatchSqlRequest.of(UPDATE.getSql()).addBatch(INVALID)));
+        assertValue(0, 1);
+    }
+
+    @Test
+    public void rawSqlAndDelimitedRequestsKeepTheirTransaction() {
+        executor.update(UPDATE.getSql()).block(TIMEOUT);
+        executor.update(SqlRequests.of(UPDATE.getSql() + ";")).block(TIMEOUT);
+        assertValue(2, 2);
+    }
+
+    @Test
+    public void publisherKeepsItsTransaction() {
         DefaultBatchSqlRequest batch = DefaultBatchSqlRequest.of(UPDATE.getSql()).addBatch(INVALID);
         assertConstraintFailure(executor.update(Mono.just(batch)));
         assertValue(0, 1);
         assertConstraintFailure(executor.update(Flux.just(UPDATE, INVALID)));
         assertValue(0, 2);
         assertEquals(Integer.valueOf(2), executor.update(Flux.just(UPDATE, UPDATE)).block(TIMEOUT));
-        assertValue(2, 3);
-        executor.updateSingle(batch).as(StepVerifier::create).expectError(IllegalArgumentException.class).verify(TIMEOUT);
-        executor.updateSingle(SqlRequests.of("update tx_test set n=5; update tx_test set n=6"))
-                .as(StepVerifier::create).expectError(IllegalArgumentException.class).verify(TIMEOUT);
         assertValue(2, 3);
     }
 

@@ -4,17 +4,20 @@ import io.r2dbc.spi.Connection;
 import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.Statement;
 import lombok.Setter;
+import org.hswebframework.ezorm.rdb.executor.BatchSqlRequest;
 import org.hswebframework.ezorm.rdb.executor.SqlRequest;
-import org.hswebframework.ezorm.rdb.executor.SqlRequests;
 import org.hswebframework.ezorm.rdb.executor.reactive.r2dbc.R2dbcReactiveSqlExecutor;
 import org.hswebframework.ezorm.rdb.executor.wrapper.ResultWrapper;
 import org.hswebframework.web.api.crud.entity.TransactionManagers;
 import org.hswebframework.web.exception.I18nSupportException;
 import org.reactivestreams.Publisher;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.r2dbc.connection.ConnectionFactoryUtils;
+import org.springframework.transaction.ReactiveTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
@@ -36,6 +39,10 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
     @Autowired
     @Setter
     private ConnectionFactory defaultFactory;
+
+    @Autowired
+    @Qualifier(TransactionManagers.reactiveTransactionManager)
+    private ReactiveTransactionManager transactionManager;
 
     @Setter
     // 同时控制普通参数的名称绑定；关闭时使用原有 SPI 位置绑定。
@@ -169,24 +176,19 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
     }
 
     @Override
-    public boolean supportsSingleUpdate() {
-        return true;
-    }
-
-    @Override
     @Transactional(rollbackFor = Throwable.class, propagation = Propagation.SUPPORTS,
                    transactionManager = TransactionManagers.reactiveTransactionManager)
-    public Mono<Integer> updateSingle(SqlRequest request) {
-        if (!SqlRequests.isSingleStatement(request)) {
-            return Mono.error(new IllegalArgumentException("A single update statement is required"));
-        }
-        return update(Mono.just(request));
-    }
-
-    @Override
-    @Transactional(rollbackFor = Throwable.class, transactionManager = TransactionManagers.reactiveTransactionManager)
     public Mono<Integer> update(SqlRequest request) {
-        return super.update(request);
+        Mono<Integer> update = super.update(request);
+        // 手动创建的执行器沿用其流式重载的事务策略。
+        if (transactionManager == null) {
+            return update;
+        }
+        // 一个请求可能展开为多条语句。内部调用流式重载不会经过 Spring 事务代理。
+        if (request instanceof BatchSqlRequest || (request.isNotEmpty() && request.getSql().indexOf(';') >= 0)) {
+            return TransactionalOperator.create(transactionManager).transactional(update);
+        }
+        return update;
     }
 
     @Override

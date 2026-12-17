@@ -136,7 +136,7 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ## 响应式单语句更新
 
-`hsweb-commons-crud` 的 `DefaultR2dbcExecutor.updateSingle` 在已有事务中复用事务连接，独立执行时使用连接的默认自动提交。EasyORM 仅将可确认的 PostgreSQL 普通单条 UPDATE 交给该入口。批量请求及通用 `update` 仍保留显式事务。需要让多次写入或事件处理共同回滚时，由业务入口声明事务。
+由 Spring 管理的 `DefaultR2dbcExecutor.update(SqlRequest)` 对普通单条请求加入已有事务，独立执行时依赖连接默认自动提交。直接传入 `BatchSqlRequest` 或 SQL 含分号时保留显式事务，流式及字符串入口也保留原事务边界。手动创建的执行器继续委托流式重载管理事务。需要多次写入或事件处理共同回滚时，由业务入口声明事务。
 
 ## 实体部分更新事件
 
