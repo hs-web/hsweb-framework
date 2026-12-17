@@ -5,6 +5,7 @@ import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.Statement;
 import lombok.Setter;
 import org.hswebframework.ezorm.rdb.executor.SqlRequest;
+import org.hswebframework.ezorm.rdb.executor.SqlRequests;
 import org.hswebframework.ezorm.rdb.executor.reactive.r2dbc.R2dbcReactiveSqlExecutor;
 import org.hswebframework.ezorm.rdb.executor.wrapper.ResultWrapper;
 import org.hswebframework.web.api.crud.entity.TransactionManagers;
@@ -146,7 +147,7 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
 
     @Override
     protected void releaseConnection(SignalType type, Connection connection) {
-        //所有方法都被事务接管,不用手动释放
+        // 连接由 doInConnection 和 Spring 事务同步管理。
     }
 
     @Override
@@ -165,6 +166,21 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
     @Transactional(rollbackFor = Throwable.class, transactionManager = TransactionManagers.reactiveTransactionManager)
     public Mono<Integer> update(Publisher<SqlRequest> request) {
         return super.update(request);
+    }
+
+    @Override
+    public boolean supportsSingleUpdate() {
+        return true;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Throwable.class, propagation = Propagation.SUPPORTS,
+                   transactionManager = TransactionManagers.reactiveTransactionManager)
+    public Mono<Integer> updateSingle(SqlRequest request) {
+        if (!SqlRequests.isSingleStatement(request)) {
+            return Mono.error(new IllegalArgumentException("A single update statement is required"));
+        }
+        return update(Mono.just(request));
     }
 
     @Override
