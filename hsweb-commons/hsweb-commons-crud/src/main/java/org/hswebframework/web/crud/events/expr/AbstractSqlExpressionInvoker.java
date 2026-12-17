@@ -7,17 +7,12 @@ import org.springframework.util.ConcurrentLruCache;
 import reactor.function.Function3;
 
 import java.util.Map;
-import java.util.function.Function;
 
 public abstract class AbstractSqlExpressionInvoker implements SqlExpressionInvoker {
 
-    private final ConcurrentLruCache<String, Function3<EntityColumnMapping, Object[], Map<String, Object>, Object>> compiled =
-        expressionCache(this::compile);
-
     // 仅缓存模板，不持有参数、列映射或实体。动态 SQL 也不能无限增长。
-    static <T> ConcurrentLruCache<String, T> expressionCache(Function<String, T> compiler) {
-        return new ConcurrentLruCache<>(1024, compiler);
-    }
+    private final ConcurrentLruCache<String, Function3<EntityColumnMapping, Object[], Map<String, Object>, Object>> compiled =
+        new ConcurrentLruCache<>(1024, this::compile);
 
     @Override
     public Object invoke(NativeSql sql, EntityColumnMapping mapping, Map<String, Object> object) {

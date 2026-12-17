@@ -43,7 +43,7 @@ public final class JSqlParserSqlExpressionInvoker implements SqlExpressionInvoke
     }
 
     private final ConcurrentLruCache<String, Value> compiled =
-        AbstractSqlExpressionInvoker.expressionCache(JSqlParserSqlExpressionInvoker::compile);
+        new ConcurrentLruCache<>(1024, JSqlParserSqlExpressionInvoker::compile);
 
     @Override
     public BiFunction<NativeSql, String, Object> bind(EntityColumnMapping mapping, Object before,
