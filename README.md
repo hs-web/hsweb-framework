@@ -136,9 +136,11 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ## 实体部分更新事件
 
+同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。
+
 普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。
 
-使用 EasyORM 的 `setIfNull`、`increment` 时，`submittedValues` 从 ORM 的提交快照保留原始表达式及显式提交后排除的值。`after` 只对有效赋值按每行旧值推算。prepare 仍可修改普通字段，表达式列保留数据库原子更新。并发修改、数据库转换或触发器可能使实际结果与事件预期值不同。
+使用 EasyORM 的 `setIfNull`、`increment` 时，`submittedValues` 从 ORM 的提交快照保留原始表达式及显式提交后排除的值。`after` 只对有效赋值按每行旧值推算。prepare 可修改普通字段。排除列保留旧值，表达式列保留数据库原子更新。并发修改、数据库转换或触发器可能使实际结果与事件预期值不同。
 
 `hsweb-commons-crud` 的 prepare / before / after 修改事件通过 `submittedValues` 提供只读的原始提交快照，保留显式 null 和虚拟属性；`before` / `after` 仍表示映射列视图。`Extendable.extensions()` 返回 null 时按空扩展处理，普通提交字段仍保留在快照中。该语义同样适用于未启用动态字段的实体更新，不改变原有事件启用规则或事务边界。
 

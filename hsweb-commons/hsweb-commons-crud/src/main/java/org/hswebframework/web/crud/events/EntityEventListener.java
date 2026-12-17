@@ -26,8 +26,6 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.Ordered;
 import reactor.core.publisher.Mono;
 import reactor.function.Function3;
-import reactor.util.function.Tuple2;
-import reactor.util.function.Tuples;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,7 +44,7 @@ public class EntityEventListener implements EventListener, Ordered {
     public static final ContextKey<List<Object>> readyToUpdateBeforeContextKey = ContextKey.of("readyToUpdateBefore");
     //更新后的数据
     public static final ContextKey<List<Object>> readyToUpdateAfterContextKey = ContextKey.of("readyToUpdateAfter");
-    // 可选的只读计算规则。旧 ORM 不提供这个键，普通更新无需加载新表达式类型。
+    // 原子列按旧值计算，排除列保留旧值。旧 ORM 的普通更新没有这个可选键。
     static final ContextKey<Map<String, UnaryOperator<Object>>> updateExpressions =
             ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
@@ -331,7 +329,7 @@ public class EntityEventListener implements EventListener, Ordered {
                 .get(MappingContextKeys.columnMapping)
                 .orElseThrow(UnsupportedOperationException::new);
 
-        // prepare 可以编辑普通字段，表达式列在后续事件中仍应反映数据库将执行的操作。
+        // prepare 只能回填普通字段，后续事件仍按只读规则展示原子列和排除列。
         projectExpressions(before, after, mapping, ctx);
         if (before.size() != 1) {
             return;
@@ -438,72 +436,36 @@ public class EntityEventListener implements EventListener, Ordered {
         Class entityType = (Class) mapping.getEntityType();
         if (repo instanceof ReactiveRepository) {
             ReactiveResultHolder holder = context.get(MappingContextKeys.reactiveResultHolder).orElse(null);
-            if (holder != null) {
-                AtomicReference<Tuple2<List<Object>, List<Object>>> updated = new AtomicReference<>();
-                //prepare
-                if (isEnabled(entityType,
-                        EntityEventType.modify,
-                        EntityEventPhase.prepare,
-                        EntityEventPhase.before,
-                        EntityEventPhase.after)) {
-                    holder.before(
-                            this.doAsyncEvent(() -> ((ReactiveRepository<Object, ?>) repo)
-                                    .createQuery()
-                                    .setParam(update.toQueryParam())
-                                    .fetch()
-                                    .collectList()
-                                    .flatMap((list) -> {
-                                        //没有数据被修改则不触发事件
-                                        if (list.isEmpty()) {
-                                            return Mono.empty();
-                                        }
-                                        List<Object> after = createAfterData(list, context);
-                                        updated.set(Tuples.of(list, after));
-                                        context.set(readyToUpdateBeforeContextKey, list);
-                                        context.set(readyToUpdateAfterContextKey, after);
-                                        EntityPrepareModifyEvent event = new EntityPrepareModifyEvent(list, after, entityType, submittedValues(context));
+            if (holder == null) return;
+            boolean prepare = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare);
+            boolean before = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.before);
+            boolean after = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after);
+            if (!prepare && !before && !after) return;
 
-                                        return sendUpdateEvent(list,
-                                                after,
-                                                entityType,
-                                                (_list, _after, _type) -> event)
-                                                .then(Mono.fromRunnable(() -> {
-                                                    if (event.hasListener()) {
-                                                        prepareUpdateInstance(list, after, context);
-                                                    }
-                                                }));
+            holder.before(doAsyncEvent(() -> ((ReactiveRepository<Object, ?>) repo)
+                .createQuery()
+                .setParam(update.toQueryParam())
+                .fetch()
+                .collectList()
+                .flatMap(rows -> {
+                    if (rows.isEmpty()) return Mono.empty();
+                    List<Object> changed = createAfterData(rows, context);
+                    context.set(readyToUpdateBeforeContextKey, rows);
+                    context.set(readyToUpdateAfterContextKey, changed);
+                    if (!prepare) return Mono.empty();
 
-                                    }).then())
-                    );
-                }
-                //before
-                if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.before)) {
-                    holder.invoke(this.doAsyncEvent(() -> {
-                        Tuple2<List<Object>, List<Object>> _tmp = updated.get();
-                        if (_tmp != null) {
-                            return sendUpdateEvent(_tmp.getT1(),
-                                    _tmp.getT2(),
-                                    entityType,
-                                    (old, fresh, entityType0) -> new EntityBeforeModifyEvent(old, fresh, entityType0, submittedValues(context)));
-                        }
-                        return Mono.empty();
-                    }));
-                }
-
-                //after
-                if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)) {
-                    holder.after(v -> this
-                            .doAsyncEvent(() -> {
-                                Tuple2<List<Object>, List<Object>> _tmp = updated.getAndSet(null);
-                                if (_tmp != null) {
-                                    return sendUpdateEvent(_tmp.getT1(),
-                                            _tmp.getT2(),
-                                            entityType,
-                                            (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context)));
-                                }
-                                return Mono.empty();
-                            }));
-                }
+                    // 同步监听器可直接编辑实体，无需注册异步任务。
+                    return sendUpdateEvent(rows, changed, entityType,
+                        (old, fresh, type) -> new EntityPrepareModifyEvent(old, fresh, type, submittedValues(context)))
+                        .then(Mono.fromRunnable(() -> prepareUpdateInstance(rows, changed, context)));
+                })));
+            if (before) {
+                holder.invoke(doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
+                    (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context)))));
+            }
+            if (after) {
+                holder.after(result -> doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
+                    (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context)))));
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
@@ -539,6 +501,14 @@ public class EntityEventListener implements EventListener, Ordered {
 
             }
         }
+    }
+
+    private Mono<Void> sendPreparedUpdate(EventContext context, Class<Object> entityType,
+                                          Function3<List<Object>, List<Object>, Class<Object>, AsyncEvent> factory) {
+        List<Object> before = context.get(readyToUpdateBeforeContextKey).orElse(null);
+        List<Object> after = context.get(readyToUpdateAfterContextKey).orElse(null);
+        if (before == null || after == null) return Mono.empty();
+        return sendUpdateEvent(before, after, entityType, factory);
     }
 
     protected void handleUpdateBefore(EventContext context) {

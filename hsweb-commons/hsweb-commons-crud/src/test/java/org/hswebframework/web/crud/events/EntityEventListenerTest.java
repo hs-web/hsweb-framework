@@ -30,7 +30,14 @@ import static org.junit.Assert.*;
 public class EntityEventListenerTest {
 
     @org.springframework.boot.test.context.TestConfiguration
-    static class DefaultListenerConfiguration {
+    static class DefaultListenerConfiguration implements EntityEventListenerCustomizer {
+        private EntityEventListenerConfigure events;
+
+        @Override
+        public void customize(EntityEventListenerConfigure configure) {
+            events = configure;
+        }
+
         @Bean
         org.hswebframework.ezorm.rdb.events.EventListener extensionListener() {
             return (type, context) -> { };
@@ -45,6 +52,9 @@ public class EntityEventListenerTest {
 
     @Autowired
     private TestEntityListener listener;
+
+    @Autowired
+    private DefaultListenerConfiguration configuration;
 
     @Before
     public void before() {
@@ -61,6 +71,38 @@ public class EntityEventListenerTest {
         Assert.assertEquals(listener.created.getAndSet(0), 1);
 
 
+    }
+
+    @Test
+    public void afterOnlyDoesNotRunPrepareOrBefore() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        configuration.events.disable(EventTestEntity.class, EntityEventType.modify,
+                                     EntityEventPhase.prepare, EntityEventPhase.before);
+        try {
+            reactiveRepository.createUpdate().set("name", "prepare-xx").increment("age", 2)
+                .where("id", entity.getId()).execute().block();
+            var stored = reactiveRepository.findById(entity.getId()).block();
+            assertEquals("prepare-xx", stored.getName());
+            assertEquals(Integer.valueOf(9), stored.getAge());
+            assertEquals(0, listener.beforeModify.get());
+            assertEquals(1, listener.modified.get());
+        } finally {
+            configuration.events.enable(EventTestEntity.class, EntityEventType.modify,
+                                        EntityEventPhase.prepare, EntityEventPhase.before);
+        }
+    }
+
+    @Test
+    public void prepareCannotChangeAnExcludedColumnInTheEventOrDatabase() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        reactiveRepository.createUpdate().set("name", "prepare-direct").increment("age", 2)
+            .excludes(EventTestEntity::getAge).where("id", entity.getId()).execute().block();
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(7), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
     }
 
     @Test
