@@ -164,6 +164,18 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void updateByIdWritesPreparedFieldsInsteadOfReplayingThePatch() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        var patch = EventTestEntity.of("prepare-direct", 8);
+        assertEquals(Integer.valueOf(1), reactiveRepository.updateById(entity.getId(), Mono.just(patch)).block());
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(90), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
+    }
+
+    @Test
     public void testUpdateByIdPreservesEntityEventsWithDefaultIdListener() {
         EventTestEntity entity = EventTestEntity.of("update-by-id", 10);
         reactiveRepository.insert(entity).block();

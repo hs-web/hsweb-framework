@@ -24,8 +24,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 public class EntitySubmittedValuesTest {
-    @Test
-    public void projectExpressionsPerRowAndKeepPhysicalAssignmentsOnPrepare() {
+    private DefaultEntityColumnMapping eventMapping() {
         var table = new H2SchemaMetadata("PUBLIC").newTable("events");
         var mapping = new DefaultEntityColumnMapping(table, EventTestEntity.class);
         for (String property : List.of("name", "age")) {
@@ -35,6 +34,25 @@ public class EntitySubmittedValuesTest {
             table.addColumn(column);
             mapping.addMapping(column.getName(), property);
         }
+        return mapping;
+    }
+
+    @Test
+    public void prepareReplacesPhysicalAssignmentWithoutAddingAnAlias() {
+        var columns = new LinkedHashMap<String, Object>();
+        columns.put("c_name", "input");
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, columns);
+        var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
+        listener.prepareUpdateInstance(List.of(EventTestEntity.of("old", 7)),
+                                       List.of(EventTestEntity.of("prepared", 7)), context);
+        assertEquals(Map.of("c_name", "prepared"), columns);
+    }
+
+    @Test
+    public void projectExpressionsPerRowAndKeepPhysicalAssignmentsOnPrepare() {
+        var mapping = eventMapping();
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
         var assignments = Map.<String, java.util.function.UnaryOperator<Object>>of("c_name", new UpdateAssignments.IfNull("new"),
                                                 "c_age", new UpdateAssignments.Increment(2));

@@ -351,10 +351,8 @@ public class EntityEventListener implements EventListener, Ordered {
             }
 
             //原始值
-            Object origin = copy.remove(column.getAlias());
-            if (origin == null) {
-                origin = copy.remove(column.getName());
-            }
+            String key = copy.containsKey(column.getAlias()) ? column.getAlias() : column.getName();
+            Object origin = copy.remove(key);
             //没有指定原始值,说明是通过事件指定的.
             if (origin == null) {
                 //值相同忽略更新,可能是事件并没有修改这个字段.
@@ -369,7 +367,7 @@ public class EntityEventListener implements EventListener, Ordered {
                 continue;
             }
             //设置新的值
-            instance.put(column.getAlias(), entry.getValue());
+            instance.put(key, entry.getValue());
         }
 
         DSLUpdate<?, ?> operator = ctx

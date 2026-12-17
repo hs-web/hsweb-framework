@@ -136,7 +136,7 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ## 实体部分更新事件
 
-同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。
+同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。单行更新在原赋值键上回填普通字段，避免属性名和物理列名重复。实体更新保留 prepare 结果需要配套的 EasyORM。
 
 普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。
 
