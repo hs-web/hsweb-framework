@@ -38,8 +38,11 @@ public class EntitySubmittedValuesTest {
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
         var assignments = Map.<String, java.util.function.UnaryOperator<Object>>of("c_name", new UpdateAssignments.IfNull("new"),
                                                 "c_age", new UpdateAssignments.Increment(2));
+        var submitted = new LinkedHashMap<String, Object>(assignments);
+        submitted.put("excluded", "input");
         var columns = new LinkedHashMap<String, Object>();
         var context = EventContext.create()
+            .set(MappingContextKeys.submittedValues, submitted)
             .set(MappingContextKeys.columnMapping, mapping)
             .set(EntityEventListener.updateExpressions, assignments)
             .set(MappingContextKeys.updateColumnInstance, columns);
@@ -51,7 +54,8 @@ public class EntitySubmittedValuesTest {
         assertEquals(Integer.valueOf(9), first.getAge());
         assertEquals("new", second.getName());
         assertNull(second.getAge());
-        assertEquals(assignments, listener.submittedValues(context));
+        assertEquals(submitted, listener.submittedValues(context));
+        assertTrue(columns.isEmpty());
 
         // 即使 prepare 修改了实体，更新仍使用数据库当前值，不追加别名赋值。
         first.setAge(100);

@@ -286,12 +286,10 @@ public class EntityEventListener implements EventListener, Ordered {
             Map<String, Object> values = new LinkedHashMap<>();
             context.get(MappingContextKeys.instance).filter(Extendable.class::isInstance)
                 .map(Extendable.class::cast).map(Extendable::extensions).ifPresent(values::putAll);
-            context.get(updateExpressions).ifPresent(values::putAll);
             values.putAll(context.get(MappingContextKeys.submittedValues)
                 .orElseGet(() -> context.get(MappingContextKeys.updateColumnInstance).orElse(Collections.emptyMap())));
-            Map<String, Object> snapshot = new LinkedHashMap<>();
-            values.forEach((key, value) -> snapshot.put(key, snapshotSubmittedValue(value)));
-            Map<String, Object> immutable = Collections.unmodifiableMap(snapshot);
+            values.replaceAll((key, value) -> snapshotSubmittedValue(value));
+            Map<String, Object> immutable = Collections.unmodifiableMap(values);
             context.set(submittedValuesContextKey, immutable);
             return immutable;
         });
