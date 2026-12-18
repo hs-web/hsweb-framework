@@ -136,6 +136,26 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ## 实体部分更新事件
 
+同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。单行更新在原赋值键上回填普通字段，避免属性名和物理列名重复。实体更新保留 prepare 结果需要配套的 EasyORM。
+
+`NativeSql` 更新事件默认使用 `JSqlParserSqlExpressionInvoker`。按 SQL 模板缓存编译结果，每行使用当前映射、旧值和本次参数求值。支持两种 CASE、普通比较、AND / OR / NOT、IS NULL、基础算术、COALESCE、IFNULL、NULLIF、ABS、ROUND、CEIL、FLOOR 及常用字符串函数。只求值命中的分支。求值成功的 NULL 清空事件字段，缺少参数、无法识别的列或不支持的表达式保留旧值。prepare 不会改写原生表达式及其预期值。
+
+列引用按当前行和 ORM 列映射解析。枚举及使用 ORM 布尔编码器的字段按存储值参与 SQL 比较，例如整数列的 true 对应 1。不会为推算事件重新编码整行。
+
+默认求值器按本模块声明的 JSqlParser 4.6 编译，应用覆盖到不兼容的主版本可能出现链接错误。支持 `%` 和 `MOD` 取余，`REPLACE` 的查找串为空时保留输入。除数为零或无法跨数据库确定的整数除法结果保留旧值。
+
+事件保留独立的 after 实体。直接使用 `new JSqlParserSqlExpressionInvoker()` 构造默认求值器。表达式用到的已映射列和推算失败时的目标旧值均通过 ORM `PropertyUtils` 从 before 读取，保留自定义属性读取和扩展属性语义。首次遇到未识别的键才展开一次完整映射，供非持久化属性查找使用。
+
+自定义 `SqlExpressionInvoker` Bean 优先。默认的 `bind` 为同一行共享包含列名、属性名和已映射空值的可变 Map。只实现 `invoke` 的扩展和显式注册的 SpEL 在返回 null 时保留旧值。明确清空请使用 `setNull`。默认 JSqlParser 能区分 SQL NULL 与无法求值，不会自动回退到 SpEL。
+
+`JSqlParserSqlExpressionInvoker` 是直接实现 `SqlExpressionInvoker` 的 final 类。使用过候选版工厂或依赖其与 SpEL 共同父类的调用方，请改用构造器和 `SqlExpressionInvoker` 接口并重新编译。曾继承候选版实现的扩展需改为实现 `SqlExpressionInvoker`，将未处理的表达式委托给持有的解析器。需要区分 SQL NULL 与失败时，覆盖 `invokeOrDefault` 并向解析器传递原 fallback。自定义编译规则可以继承 `AbstractSqlExpressionInvoker`。需要代理时使用接口代理。
+
+事件值按写前数据推算，实际结果还可能受数据库排序规则、精度、时区和并发状态影响。
+
+普通更新兼容不提供表达式上下文的 EasyORM。原子赋值要求配套升级 ORM 和 CRUD 监听器。旧监听器无法推算表达式列，事件中的该列可能保留旧值。
+
+使用 EasyORM 的 `setIfNull`、`increment` 时，`submittedValues` 从 ORM 的提交快照保留原始表达式及显式提交后排除的值。`after` 只对有效赋值按每行旧值推算。prepare 可修改普通字段。排除列保留旧值，表达式列保留数据库原子更新。并发修改、数据库转换或触发器可能使实际结果与事件预期值不同。
+
 `hsweb-commons-crud` 的 prepare / before / after 修改事件通过 `submittedValues` 提供只读的原始提交快照，保留显式 null 和虚拟属性；`before` / `after` 仍表示映射列视图。`Extendable.extensions()` 返回 null 时按空扩展处理，普通提交字段仍保留在快照中。该语义同样适用于未启用动态字段的实体更新，不改变原有事件启用规则或事务边界。
 
 ## 查询操作上下文

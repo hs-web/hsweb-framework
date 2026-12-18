@@ -17,6 +17,7 @@ import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.mapping.events.ReactiveResultHolder;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
+import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
 import org.hswebframework.web.api.crud.entity.Entity;
 import org.hswebframework.web.bean.FastBeanCopier;
 import org.hswebframework.web.event.AsyncEvent;
@@ -25,13 +26,12 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.Ordered;
 import reactor.core.publisher.Mono;
 import reactor.function.Function3;
-import reactor.util.function.Tuple2;
-import reactor.util.function.Tuples;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import static org.hswebframework.web.crud.events.EntityEventHelper.publishEvent;
 
@@ -44,6 +44,10 @@ public class EntityEventListener implements EventListener, Ordered {
     public static final ContextKey<List<Object>> readyToUpdateBeforeContextKey = ContextKey.of("readyToUpdateBefore");
     //更新后的数据
     public static final ContextKey<List<Object>> readyToUpdateAfterContextKey = ContextKey.of("readyToUpdateAfter");
+    // 原子列按旧值计算，排除列保留旧值。旧 ORM 的普通更新没有这个可选键。
+    static final ContextKey<Map<String, UnaryOperator<Object>>> updateExpressions =
+            ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
+    private static final ContextKey<Map<String, Object[]>> nativeValues = ContextKey.of("entityNativeValues");
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
 
     private final ApplicationEventPublisher eventPublisher;
@@ -199,8 +203,9 @@ public class EntityEventListener implements EventListener, Ordered {
                 .get(MappingContextKeys.updateColumnInstance)
                 .orElse(Collections.emptyMap());
 
+        Map<String, Object[]> projected = null;
         for (Object old : olds) {
-            Map<String, Object> oldMap = null;
+            BiFunction<NativeSql, String, Object> evaluate = null;
             Object data = FastBeanCopier.copy(old, mapping.newInstance());
             for (Map.Entry<String, Object> entry : columns.entrySet()) {
 
@@ -210,19 +215,25 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
 
                 Object value = entry.getValue();
-
                 //set null
                 if (value instanceof NullValue) {
                     value = null;
                 }
                 //原生sql
-                if (value instanceof NativeSql) {
-                    value = expressionInvoker == null ? null : expressionInvoker.invoke(
-                            ((NativeSql) value),
-                            mapping,
-                            oldMap == null ? oldMap = createFullMapping(old, mapping) : oldMap);
-                    if (value == null) {
-                        continue;
+                if (value instanceof NativeSql sql) {
+                    if (evaluate == null && expressionInvoker != null) {
+                        evaluate = expressionInvoker.bind(mapping, old, () -> createFullMapping(old, mapping));
+                    }
+                    value = evaluate == null
+                        ? PropertyUtils.getProperty(old, column.getAlias(), mapping).orElse(null)
+                        : evaluate.apply(sql, column.getAlias());
+                    // 只保存 prepare 需要恢复的列，避免重复调用自定义求值器。
+                    if (newValues.isEmpty() && projected == null) {
+                        boolean prepare = isEnabled(mapping.getEntityType(), EntityEventType.modify, EntityEventPhase.prepare);
+                        if (prepare) projected = new HashMap<>();
+                    }
+                    if (projected != null) {
+                        projected.computeIfAbsent(column.getAlias(), key -> new Object[olds.size()])[newValues.size()] = value;
                     }
                 }
 
@@ -233,17 +244,31 @@ public class EntityEventListener implements EventListener, Ordered {
             }
             newValues.add(data);
         }
+        if (projected != null && !projected.isEmpty()) context.set(nativeValues, projected);
+        projectExpressions(olds, newValues, mapping, context);
         return newValues;
+    }
+
+    private static void projectExpressions(List<Object> before, List<Object> after,
+                                           EntityColumnMapping mapping, EventContext context) {
+        context.get(updateExpressions).ifPresent(expressions -> expressions.forEach((name, compute) ->
+            mapping.getColumnByName(name).ifPresent(column -> {
+                String property = column.getAlias();
+                for (int i = 0; i < before.size(); i++) {
+                    Object current = PropertyUtils.getProperty(before.get(i), property, mapping).orElse(null);
+                    PropertyUtils.setProperty(after.get(i), property, compute.apply(current), mapping);
+                }
+            })));
     }
 
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
         Map<String, Object> map = FastBeanCopier.copy(old, new HashMap<>());
 
-        for (RDBColumnMetadata column : mapping.getTable().getColumns()) {
-            if (map.containsKey(column.getAlias())) {
-                map.put(column.getName(), map.get(column.getAlias()));
-            }
-        }
+        // Bean 拷贝会省略 null。已映射的空列仍需参与 IS NULL 和 COALESCE 求值。
+        mapping.getColumnPropertyMapping().forEach((column, property) -> {
+            map.putIfAbsent(property, null);
+            map.put(column, map.get(property));
+        });
 
         return map;
     }
@@ -271,9 +296,8 @@ public class EntityEventListener implements EventListener, Ordered {
                 .map(Extendable.class::cast).map(Extendable::extensions).ifPresent(values::putAll);
             values.putAll(context.get(MappingContextKeys.submittedValues)
                 .orElseGet(() -> context.get(MappingContextKeys.updateColumnInstance).orElse(Collections.emptyMap())));
-            Map<String, Object> snapshot = new LinkedHashMap<>();
-            values.forEach((key, value) -> snapshot.put(key, snapshotSubmittedValue(value)));
-            Map<String, Object> immutable = Collections.unmodifiableMap(snapshot);
+            values.replaceAll((key, value) -> snapshotSubmittedValue(value));
+            Map<String, Object> immutable = Collections.unmodifiableMap(values);
             context.set(submittedValuesContextKey, immutable);
             return immutable;
         });
@@ -308,17 +332,28 @@ public class EntityEventListener implements EventListener, Ordered {
         Map<String, Object> instance = ctx
                 .get(MappingContextKeys.updateColumnInstance)
                 .orElse(null);
-        if (before.size() != 1 || after.size() != 1 || instance == null) {
-            //不支持一次性更新多条数据时设置.
+        if (instance == null || before.size() != after.size()) {
             return;
         }
         EntityColumnMapping mapping = ctx
                 .get(MappingContextKeys.columnMapping)
                 .orElseThrow(UnsupportedOperationException::new);
 
+        // prepare 只能回填普通字段，后续事件仍按只读规则展示原子列和排除列。
+        ctx.get(nativeValues).ifPresent(columns -> columns.forEach((property, values) -> {
+            for (int i = 0; i < after.size(); i++) {
+                PropertyUtils.setProperty(after.get(i), property, values[i], mapping);
+            }
+        }));
+        projectExpressions(before, after, mapping, ctx);
+        if (before.size() != 1) {
+            return;
+        }
+
         Object afterEntity = after.get(0);
         Object beforeEntity = before.get(0);
         Map<String, Object> copy = new HashMap<>(instance);
+        var expressions = ctx.get(updateExpressions).orElse(Collections.emptyMap());
 
         Map<String, Object> afterMap = FastBeanCopier.copy(afterEntity, new HashMap<>());
         Map<String, Object> beforeMap = FastBeanCopier.copy(beforeEntity, new HashMap<>());
@@ -331,10 +366,8 @@ public class EntityEventListener implements EventListener, Ordered {
             }
 
             //原始值
-            Object origin = copy.remove(column.getAlias());
-            if (origin == null) {
-                origin = copy.remove(column.getName());
-            }
+            String key = copy.containsKey(column.getAlias()) ? column.getAlias() : column.getName();
+            Object origin = copy.remove(key);
             //没有指定原始值,说明是通过事件指定的.
             if (origin == null) {
                 //值相同忽略更新,可能是事件并没有修改这个字段.
@@ -344,12 +377,12 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
             }
 
-            //按sql更新 忽略
-            if (origin instanceof NativeSql) {
+            // 事件中的预期值不能替代数据库按当前列值执行的表达式。
+            if (origin instanceof NativeSql || expressions.containsKey(column.getName())) {
                 continue;
             }
             //设置新的值
-            instance.put(column.getAlias(), entry.getValue());
+            instance.put(key, entry.getValue());
         }
 
         DSLUpdate<?, ?> operator = ctx
@@ -416,72 +449,36 @@ public class EntityEventListener implements EventListener, Ordered {
         Class entityType = (Class) mapping.getEntityType();
         if (repo instanceof ReactiveRepository) {
             ReactiveResultHolder holder = context.get(MappingContextKeys.reactiveResultHolder).orElse(null);
-            if (holder != null) {
-                AtomicReference<Tuple2<List<Object>, List<Object>>> updated = new AtomicReference<>();
-                //prepare
-                if (isEnabled(entityType,
-                        EntityEventType.modify,
-                        EntityEventPhase.prepare,
-                        EntityEventPhase.before,
-                        EntityEventPhase.after)) {
-                    holder.before(
-                            this.doAsyncEvent(() -> ((ReactiveRepository<Object, ?>) repo)
-                                    .createQuery()
-                                    .setParam(update.toQueryParam())
-                                    .fetch()
-                                    .collectList()
-                                    .flatMap((list) -> {
-                                        //没有数据被修改则不触发事件
-                                        if (list.isEmpty()) {
-                                            return Mono.empty();
-                                        }
-                                        List<Object> after = createAfterData(list, context);
-                                        updated.set(Tuples.of(list, after));
-                                        context.set(readyToUpdateBeforeContextKey, list);
-                                        context.set(readyToUpdateAfterContextKey, after);
-                                        EntityPrepareModifyEvent event = new EntityPrepareModifyEvent(list, after, entityType, submittedValues(context));
+            if (holder == null) return;
+            boolean prepare = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare);
+            boolean before = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.before);
+            boolean after = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after);
+            if (!prepare && !before && !after) return;
 
-                                        return sendUpdateEvent(list,
-                                                after,
-                                                entityType,
-                                                (_list, _after, _type) -> event)
-                                                .then(Mono.fromRunnable(() -> {
-                                                    if (event.hasListener()) {
-                                                        prepareUpdateInstance(list, after, context);
-                                                    }
-                                                }));
+            holder.before(doAsyncEvent(() -> ((ReactiveRepository<Object, ?>) repo)
+                .createQuery()
+                .setParam(update.toQueryParam())
+                .fetch()
+                .collectList()
+                .flatMap(rows -> {
+                    if (rows.isEmpty()) return Mono.empty();
+                    List<Object> changed = createAfterData(rows, context);
+                    context.set(readyToUpdateBeforeContextKey, rows);
+                    context.set(readyToUpdateAfterContextKey, changed);
+                    if (!prepare) return Mono.empty();
 
-                                    }).then())
-                    );
-                }
-                //before
-                if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.before)) {
-                    holder.invoke(this.doAsyncEvent(() -> {
-                        Tuple2<List<Object>, List<Object>> _tmp = updated.get();
-                        if (_tmp != null) {
-                            return sendUpdateEvent(_tmp.getT1(),
-                                    _tmp.getT2(),
-                                    entityType,
-                                    (old, fresh, entityType0) -> new EntityBeforeModifyEvent(old, fresh, entityType0, submittedValues(context)));
-                        }
-                        return Mono.empty();
-                    }));
-                }
-
-                //after
-                if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)) {
-                    holder.after(v -> this
-                            .doAsyncEvent(() -> {
-                                Tuple2<List<Object>, List<Object>> _tmp = updated.getAndSet(null);
-                                if (_tmp != null) {
-                                    return sendUpdateEvent(_tmp.getT1(),
-                                            _tmp.getT2(),
-                                            entityType,
-                                            (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context)));
-                                }
-                                return Mono.empty();
-                            }));
-                }
+                    // 同步监听器可直接编辑实体，无需注册异步任务。
+                    return sendUpdateEvent(rows, changed, entityType,
+                        (old, fresh, type) -> new EntityPrepareModifyEvent(old, fresh, type, submittedValues(context)))
+                        .then(Mono.fromRunnable(() -> prepareUpdateInstance(rows, changed, context)));
+                })));
+            if (before) {
+                holder.invoke(doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
+                    (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context)))));
+            }
+            if (after) {
+                holder.after(result -> doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
+                    (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context)))));
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
@@ -517,6 +514,14 @@ public class EntityEventListener implements EventListener, Ordered {
 
             }
         }
+    }
+
+    private Mono<Void> sendPreparedUpdate(EventContext context, Class<Object> entityType,
+                                          Function3<List<Object>, List<Object>, Class<Object>, AsyncEvent> factory) {
+        List<Object> before = context.get(readyToUpdateBeforeContextKey).orElse(null);
+        List<Object> after = context.get(readyToUpdateAfterContextKey).orElse(null);
+        if (before == null || after == null) return Mono.empty();
+        return sendUpdateEvent(before, after, entityType, factory);
     }
 
     protected void handleUpdateBefore(EventContext context) {

@@ -23,7 +23,7 @@ import org.hswebframework.web.crud.annotation.EnableEasyormRepository;
 import org.hswebframework.web.crud.entity.factory.EntityMappingCustomizer;
 import org.hswebframework.web.crud.entity.factory.MapperEntityFactory;
 import org.hswebframework.web.crud.events.*;
-import org.hswebframework.web.crud.events.expr.SpelSqlExpressionInvoker;
+import org.hswebframework.web.crud.events.expr.JSqlParserSqlExpressionInvoker;
 import org.hswebframework.web.crud.generator.*;
 import org.hswebframework.web.crud.query.DefaultQueryHelper;
 import org.hswebframework.web.crud.query.QueryHelper;
@@ -144,7 +144,7 @@ public class EasyormConfiguration {
         DefaultEntityEventListenerConfigure configure = new DefaultEntityEventListenerConfigure();
         customizers.forEach(customizer -> customizer.customize(configure));
         EntityEventListener entityEventListener = new EntityEventListener(eventPublisher, configure);
-        entityEventListener.setExpressionInvoker(invokers.getIfAvailable(SpelSqlExpressionInvoker::new));
+        entityEventListener.setExpressionInvoker(invokers.getIfAvailable(JSqlParserSqlExpressionInvoker::new));
 
         return entityEventListener;
     }

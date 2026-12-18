@@ -142,7 +142,7 @@ public class SpelSqlExpressionInvoker extends AbstractSqlExpressionInvoker {
                 if (args != null && args.length != 0) {
                     int index = 0;
                     for (Object parameter : args) {
-                        object.put("_arg" + index, parameter);
+                        object.put("_arg" + index++, parameter);
                     }
                 }
                 return SHARED_CONTEXT.doWith(

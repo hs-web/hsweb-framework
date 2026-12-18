@@ -30,7 +30,14 @@ import static org.junit.Assert.*;
 public class EntityEventListenerTest {
 
     @org.springframework.boot.test.context.TestConfiguration
-    static class DefaultListenerConfiguration {
+    static class DefaultListenerConfiguration implements EntityEventListenerCustomizer {
+        private EntityEventListenerConfigure events;
+
+        @Override
+        public void customize(EntityEventListenerConfigure configure) {
+            events = configure;
+        }
+
         @Bean
         org.hswebframework.ezorm.rdb.events.EventListener extensionListener() {
             return (type, context) -> { };
@@ -45,6 +52,9 @@ public class EntityEventListenerTest {
 
     @Autowired
     private TestEntityListener listener;
+
+    @Autowired
+    private DefaultListenerConfiguration configuration;
 
     @Before
     public void before() {
@@ -61,6 +71,67 @@ public class EntityEventListenerTest {
         Assert.assertEquals(listener.created.getAndSet(0), 1);
 
 
+    }
+
+    @Test
+    public void afterOnlyDoesNotRunPrepareOrBefore() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        configuration.events.disable(EventTestEntity.class, EntityEventType.modify,
+                                     EntityEventPhase.prepare, EntityEventPhase.before);
+        try {
+            reactiveRepository.createUpdate().set("name", "prepare-xx").increment("age", 2)
+                .where("id", entity.getId()).execute().block();
+            var stored = reactiveRepository.findById(entity.getId()).block();
+            assertEquals("prepare-xx", stored.getName());
+            assertEquals(Integer.valueOf(9), stored.getAge());
+            assertEquals(0, listener.beforeModify.get());
+            assertEquals(1, listener.modified.get());
+        } finally {
+            configuration.events.enable(EventTestEntity.class, EntityEventType.modify,
+                                        EntityEventPhase.prepare, EntityEventPhase.before);
+        }
+    }
+
+    @Test
+    public void prepareCannotChangeAnExcludedColumnInTheEventOrDatabase() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        reactiveRepository.createUpdate().set("name", "prepare-direct").increment("age", 2)
+            .excludes(EventTestEntity::getAge).where("id", entity.getId()).execute().block();
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(7), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
+    }
+
+    @Test
+    public void prepareKeepsAtomicAssignmentsAndCanEditOrdinaryColumns() {
+        EventTestEntity entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity)
+            .then(Mono.defer(() -> reactiveRepository.createUpdate()
+                .setIfNull(EventTestEntity::getName, "new")
+                .increment(EventTestEntity::getAge, 2)
+                .where("id", entity.getId()).execute()))
+            .then(Mono.defer(() -> reactiveRepository.findById(entity.getId())))
+            .as(StepVerifier::create)
+            .assertNext(row -> {
+                assertEquals("old", row.getName());
+                assertEquals(Integer.valueOf(9), row.getAge());
+            })
+            .verifyComplete();
+
+        reactiveRepository.createUpdate()
+            .set("name", "prepare-xx")
+            .increment("age", 1)
+            .where("id", entity.getId()).execute()
+            .then(reactiveRepository.findById(entity.getId()))
+            .as(StepVerifier::create)
+            .assertNext(row -> {
+                assertEquals("prepare-0", row.getName());
+                assertEquals(Integer.valueOf(10), row.getAge());
+            })
+            .verifyComplete();
     }
 
     @Test
@@ -90,6 +161,18 @@ public class EntityEventListenerTest {
             .expectComplete()
             .verify();
 
+    }
+
+    @Test
+    public void updateByIdWritesPreparedFieldsInsteadOfReplayingThePatch() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        var patch = EventTestEntity.of("prepare-direct", 8);
+        assertEquals(Integer.valueOf(1), reactiveRepository.updateById(entity.getId(), Mono.just(patch)).block());
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(90), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
     }
 
     @Test
@@ -137,6 +220,41 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void nativeCaseUsesTheSameOldRowInTheEventAndDatabase() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        for (int expected : new int[]{5, 3, 1, 0}) {
+            reactiveRepository.createUpdate()
+                .set("name", "prepare-direct")
+                .set("age", NativeSql.of("case when age - ? <= ? then 0 else age - ? end", 2, 0, 2))
+                .where("id", entity.getId()).execute().block();
+            var stored = reactiveRepository.findById(entity.getId()).block();
+            assertEquals(Integer.valueOf(expected), stored.getAge());
+            assertEquals(stored.getAge(), listener.lastModifiedAge);
+            assertEquals("prepared", stored.getName());
+        }
+    }
+
+    @Test
+    public void prepareCannotReplaceNativeSqlAndParametersKeepTheirOrder() {
+        var entity = EventTestEntity.of("old", 7);
+        reactiveRepository.insert(entity).block();
+        reactiveRepository.createUpdate()
+            .set("name", "prepare-direct")
+            .set("age", NativeSql.of("coalesce(age + ?, ?)", 2, 10))
+            .where("id", entity.getId()).execute().block();
+        var stored = reactiveRepository.findById(entity.getId()).block();
+        assertEquals("prepared", stored.getName());
+        assertEquals(Integer.valueOf(9), stored.getAge());
+        assertEquals(stored.getAge(), listener.lastModifiedAge);
+
+        reactiveRepository.createUpdate().set("age", NativeSql.of("null"))
+            .where("id", entity.getId()).execute().block();
+        assertNull(reactiveRepository.findById(entity.getId()).block().getAge());
+        assertNull(listener.lastModifiedAge);
+    }
+
+    @Test
     public void testUpdateNative() {
         EventTestEntity entity = EventTestEntity.of("test-update-native", null);
         reactiveRepository
@@ -157,6 +275,8 @@ public class EntityEventListenerTest {
             .verifyComplete();
 
         Assert.assertEquals(1, listener.modified.getAndSet(0));
+        assertEquals(Integer.valueOf(10), listener.lastModifiedAge);
+        assertEquals(listener.lastModifiedAge, reactiveRepository.findById(entity.getId()).block().getAge());
 
     }
 
