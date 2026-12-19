@@ -4,6 +4,7 @@ import io.r2dbc.spi.Connection;
 import io.r2dbc.spi.ConnectionFactory;
 import io.r2dbc.spi.Statement;
 import lombok.Setter;
+import org.hswebframework.ezorm.rdb.executor.BatchSqlRequest;
 import org.hswebframework.ezorm.rdb.executor.SqlRequest;
 import org.hswebframework.ezorm.rdb.executor.reactive.r2dbc.R2dbcReactiveSqlExecutor;
 import org.hswebframework.ezorm.rdb.executor.wrapper.ResultWrapper;
@@ -11,9 +12,12 @@ import org.hswebframework.web.api.crud.entity.TransactionManagers;
 import org.hswebframework.web.exception.I18nSupportException;
 import org.reactivestreams.Publisher;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.r2dbc.connection.ConnectionFactoryUtils;
+import org.springframework.transaction.ReactiveTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
@@ -35,6 +39,10 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
     @Autowired
     @Setter
     private ConnectionFactory defaultFactory;
+
+    @Autowired
+    @Qualifier(TransactionManagers.reactiveTransactionManager)
+    private ReactiveTransactionManager transactionManager;
 
     @Setter
     // 同时控制普通参数的名称绑定；关闭时使用原有 SPI 位置绑定。
@@ -146,7 +154,7 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
 
     @Override
     protected void releaseConnection(SignalType type, Connection connection) {
-        //所有方法都被事务接管,不用手动释放
+        // 连接由 doInConnection 和 Spring 事务同步管理。
     }
 
     @Override
@@ -168,9 +176,15 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
     }
 
     @Override
-    @Transactional(rollbackFor = Throwable.class, transactionManager = TransactionManagers.reactiveTransactionManager)
+    @Transactional(rollbackFor = Throwable.class, propagation = Propagation.SUPPORTS,
+                   transactionManager = TransactionManagers.reactiveTransactionManager)
     public Mono<Integer> update(SqlRequest request) {
-        return super.update(request);
+        Mono<Integer> update = super.update(request);
+        // 批量请求会展开为多条语句，内部调用流式重载不会经过 Spring 事务代理。
+        if (request instanceof BatchSqlRequest && transactionManager != null) {
+            return TransactionalOperator.create(transactionManager).transactional(update);
+        }
+        return update;
     }
 
     @Override

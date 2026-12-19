@@ -134,6 +134,10 @@ public Mono<String> addAccount(@RequestBody Mono<Account> account){
 
 ```
 
+## 响应式更新的事务边界
+
+由 Spring 管理的 `DefaultR2dbcExecutor.update(SqlRequest)` 仅对 `BatchSqlRequest` 显式管理整批事务。普通请求加入已有事务，独立执行时依赖连接默认自动提交，SQL 文本不影响事务选择。流式和字符串入口保留原事务边界，手动创建的执行器继续委托流式重载管理事务。多条语句需要共同回滚时，请使用批量请求或由调用方声明事务。
+
 ## 实体部分更新事件
 
 同步和响应式更新均按配置派发 prepare、before 和 after。仅启用 after 时不会调用 prepare。需要在写入前修改字段的监听器须开启 prepare。单行更新在原赋值键上回填普通字段，避免属性名和物理列名重复。实体更新保留 prepare 结果需要配套的 EasyORM。
