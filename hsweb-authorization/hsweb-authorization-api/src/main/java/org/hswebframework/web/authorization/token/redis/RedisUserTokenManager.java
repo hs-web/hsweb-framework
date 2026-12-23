@@ -26,11 +26,14 @@ import reactor.core.Disposables;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -44,7 +47,19 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
 
     private static final int TOKEN_CONCURRENCY = 16;
 
-    private static final ScanOptions TOKEN_SCAN_OPTIONS = ScanOptions.scanOptions().count(256).build();
+    // signInTime alone cannot distinguish two issuances in the same millisecond.
+    // Existing hashes without a revision remain readable and use the original identity fields.
+    private static final String REVISION = "sessionRevision";
+    private static final RedisScript<Long> UPDATE_SESSION = RedisScript.of("""
+        if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2]
+          or redis.call('HGET', KEYS[1], ARGV[3]) ~= ARGV[4]
+          or redis.call('HGET', KEYS[1], ARGV[5]) ~= ARGV[6] then return 0 end
+        local revision = redis.call('HGET', KEYS[1], ARGV[7])
+        if (revision or '') ~= ARGV[8] then return 0 end
+        if #ARGV == 8 then return redis.call('DEL', KEYS[1]) end
+        redis.call('HSET', KEYS[1], ARGV[9], ARGV[10])
+        return 1
+        """, Long.class);
 
     // Guard the issuance snapshot; a delayed touch must not overwrite a reissued token.
     private static final RedisScript<Long> TOUCH_SCRIPT = RedisScript.of(
@@ -52,6 +67,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
         "or redis.call('HGET', KEYS[1], ARGV[3]) ~= ARGV[4] " +
         "or redis.call('HGET', KEYS[1], ARGV[5]) ~= ARGV[6] " +
         "or redis.call('HGET', KEYS[1], ARGV[7]) ~= ARGV[8] then return 0 end " +
+        "if (redis.call('HGET', KEYS[1], ARGV[12]) or '') ~= ARGV[13] then return 0 end " +
         "redis.call('HSET', KEYS[1], ARGV[9], ARGV[10]) " +
         "return redis.call('PEXPIRE', KEYS[1], ARGV[11])", Long.class);
 
@@ -62,6 +78,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
     private final ReactiveHashOperations<Object, String, Object> userTokenStore;
 
     private final ReactiveSetOperations<Object, Object> userTokenMapping;
+    private final RedisUserTokenIndex index;
 
     @Setter
     private Map<String, SimpleUserToken> localCache = new ConcurrentHashMap<>();
@@ -72,6 +89,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
         this.operations = operations;
         this.userTokenStore = operations.opsForHash();
         this.userTokenMapping = operations.opsForSet();
+        this.index = new RedisUserTokenIndex(operations);
         subscriptions.add(this.operations
             .listenToChannel("_user_token_removed")
             .subscribe(msg -> localCache.remove(String.valueOf(msg.getMessage())),
@@ -132,23 +150,27 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
         if (inCache != null && inCache.isNormal()) {
             return Mono.just(inCache);
         }
-        return userTokenStore
-            .entries(getTokenRedisKey(token))
-            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue))
-            .filter(map -> !map.isEmpty() && map.containsKey("token") && map.containsKey("userId"))
-            .map(SimpleUserToken::of)
+        return readSession(token)
             .doOnNext(userToken -> localCache.put(userToken.getToken(), userToken))
             .cast(UserToken.class);
     }
 
+    private Mono<SimpleUserToken> readSession(String token) {
+        return userTokenStore.entries(getTokenRedisKey(token))
+            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue))
+            .filter(map -> token.equals(map.get("token")) && map.containsKey("userId"))
+            .map(SimpleUserToken::of);
+    }
+
+    private Flux<SimpleUserToken> sessions(String userId) {
+        return index.members(getUserRedisKey(userId))
+            .flatMap(token -> readSession(token)
+                .filter(session -> userId.equals(session.getUserId())), TOKEN_CONCURRENCY);
+    }
+
     @Override
     public Flux<UserToken> getByUserId(String userId) {
-        String redisKey = getUserRedisKey(userId);
-        return userTokenMapping
-            .scan(redisKey, TOKEN_SCAN_OPTIONS)
-            .map(String::valueOf)
-            .flatMap(token -> getByToken(token)
-                .filter(userToken -> userId.equals(userToken.getUserId())), TOKEN_CONCURRENCY);
+        return sessions(userId).cast(UserToken.class);
     }
 
     @Override
@@ -200,46 +222,68 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
 
     @Override
     public Mono<Void> signOutByUserId(String userId) {
-        return this
-            .getByUserId(userId)
-            .flatMap(userToken -> operations
-                .delete(getTokenRedisKey(userToken.getToken()))
-                .then(onTokenRemoved(userToken)))
-            .then(operations.delete(getUserRedisKey(userId)))
-            .then();
+        return updateUserSessions(userId, null, null);
     }
 
     @Override
     public Mono<Void> signOutByToken(String token) {
-        //delete token
-        //srem user token
-        return getByToken(token)
-            .flatMap(t -> operations
-                .delete(getTokenRedisKey(t.getToken()))
-                .then(userTokenMapping.remove(getUserRedisKey(t.getUserId()), token))
-                .then(onTokenRemoved(t))
-            )
-            .then();
+        return readSession(token).flatMap(session -> updateSession(session, null));
     }
 
     @Override
     public Mono<Void> changeUserState(String userId, TokenState state) {
-
-        return getByUserId(userId)
-            .flatMap(token -> changeTokenState(token.getToken(), state))
-            .then();
+        return updateUserSessions(userId, null, Objects.requireNonNull(state));
     }
 
     @Override
     public Mono<Void> changeTokenState(String token, TokenState state) {
+        Objects.requireNonNull(state);
+        return readSession(token).flatMap(session -> updateSession(session, state));
+    }
 
-        return getByToken(token)
-            .flatMap(old -> {
-                SimpleUserToken newToken = FastBeanCopier.copy(old, new SimpleUserToken());
-                newToken.setState(state);
-                return userTokenStore
-                    .put(getTokenRedisKey(token), "state", state.getValue())
-                    .then(onTokenChanged(old, newToken));
+    private Mono<Void> updateUserSessions(String userId, String type, TokenState state) {
+        return Mono.defer(() -> {
+            long started = System.currentTimeMillis();
+            return sessions(userId)
+                .filter(session -> session.getSignInTime() <= started)
+                .filter(session -> type == null || type.equals(session.getType()))
+                .flatMap(session -> updateSession(session, state), TOKEN_CONCURRENCY)
+                .then();
+        });
+    }
+
+    // A null state removes the observed issuance. No operation spans the user and token slots.
+    private Mono<Void> updateSession(SimpleUserToken old, TokenState state) {
+        RedisSerializationContext<Object, Object> serialization = operations.getSerializationContext();
+        var keys = serialization.getHashKeySerializationPair();
+        var values = serialization.getHashValueSerializationPair();
+        var args = new ArrayList<ByteBuffer>(10);
+        args.add(keys.write("token"));
+        args.add(values.write(old.getToken()));
+        args.add(keys.write("userId"));
+        args.add(values.write(old.getUserId()));
+        args.add(keys.write("signInTime"));
+        args.add(values.write(old.getSignInTime()));
+        args.add(keys.write(REVISION));
+        args.add(old.sessionRevision == null ? ByteBuffer.allocate(0) : values.write(old.sessionRevision));
+        if (state != null) {
+            args.add(keys.write("state"));
+            args.add(values.write(state.getValue()));
+        }
+        return operations.execute(UPDATE_SESSION, Collections.singletonList(getTokenRedisKey(old.getToken())),
+                                  args, value -> (ByteBuffer) value,
+                                  buffer -> Long.parseLong(StandardCharsets.US_ASCII.decode(buffer).toString()))
+            .single()
+            .flatMap(changed -> {
+                if (changed == 0L) return Mono.empty();
+                if (state == null) {
+                    return removeInvalidMapping(getUserRedisKey(old.getUserId()), old.getUserId(), old.getToken())
+                        .then(Mono.defer(() -> onTokenRemoved(old)));
+                }
+                SimpleUserToken updated = FastBeanCopier.copy(old, new SimpleUserToken());
+                updated.sessionRevision = old.sessionRevision;
+                updated.setState(state);
+                return onTokenChanged(old, updated);
             });
     }
 
@@ -257,6 +301,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
             map.put("maxInactiveInterval", expires);
             map.put("state", TokenState.normal.getValue());
             map.put("signInTime", System.currentTimeMillis());
+            map.put(REVISION, UUID.randomUUID().toString());
             map.put("lastRequestTime", System.currentTimeMillis());
             cacheBuilder.accept(map);
             String key = getTokenRedisKey(token);
@@ -314,13 +359,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
                         });
 
                 } else if (mode == AllopatricLoginMode.offlineOther) {
-                    return getByUserId(userId)
-                        .flatMap(userToken -> {
-                            if (type.equals(userToken.getType())) {
-                                return this.changeTokenState(userToken.getToken(), TokenState.offline);
-                            }
-                            return Mono.empty();
-                        })
+                    return updateUserSessions(userId, type, TokenState.offline)
                         .then(doSign);
                 }
 
@@ -380,9 +419,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
                 // Serial user scans keep the total number of in-flight member checks bounded.
                 .concatMap(key -> {
                     String userId = key.substring(key.indexOf(USER_KEY_PREFIX) + USER_KEY_PREFIX.length());
-                    return userTokenMapping
-                        .scan(key, TOKEN_SCAN_OPTIONS)
-                        .map(String::valueOf)
+                    return index.members(key)
                         .flatMap(token -> {
                             checked.incrementAndGet();
                             return tokenBelongsTo(token, userId)
@@ -416,6 +453,7 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
             return Mono.empty();
         }
         RedisSerializationContext<Object, Object> serialization = operations.getSerializationContext();
+        String revision = token instanceof SimpleUserToken simple ? simple.sessionRevision : null;
         // Hash arguments retain the template codecs; only PEXPIRE's TTL uses plain-text milliseconds.
         return operations.execute(TOUCH_SCRIPT,
                                   Collections.singletonList(getTokenRedisKey(token.getToken())),
@@ -429,7 +467,10 @@ public class RedisUserTokenManager implements UserTokenManager, AutoCloseable {
                                                 serialization.getHashValueSerializationPair().write(token.getMaxInactiveInterval()),
                                                 serialization.getHashKeySerializationPair().write("lastRequestTime"),
                                                 serialization.getHashValueSerializationPair().write(token.getLastRequestTime()),
-                                                ByteBuffer.wrap(Long.toString(token.getMaxInactiveInterval()).getBytes(StandardCharsets.US_ASCII))),
+                                                ByteBuffer.wrap(Long.toString(token.getMaxInactiveInterval()).getBytes(StandardCharsets.US_ASCII)),
+                                                serialization.getHashKeySerializationPair().write(REVISION),
+                                                revision == null ? ByteBuffer.allocate(0) :
+                                                    serialization.getHashValueSerializationPair().write(revision)),
                                   value -> (ByteBuffer) value,
                                   buffer -> Long.parseLong(StandardCharsets.US_ASCII.decode(buffer).toString()))
                          .then();
