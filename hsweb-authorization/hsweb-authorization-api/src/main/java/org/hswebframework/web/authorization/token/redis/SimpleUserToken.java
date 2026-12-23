@@ -1,5 +1,6 @@
 package org.hswebframework.web.authorization.token.redis;
 
+import lombok.AccessLevel;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
@@ -13,9 +14,16 @@ import java.util.Map;
 
 @Getter
 @Setter
-@ToString(exclude = "token")
+@ToString(exclude = {"token", "sessionRevision"})
 @EqualsAndHashCode(of = "token")
 public class SimpleUserToken implements UserToken {
+
+    private static final long serialVersionUID = 8512188800970804082L;
+
+    // Redis-only identity of this issuance. Keep the public token and its wire format unchanged.
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    transient String sessionRevision;
 
     private String userId;
 
@@ -35,10 +43,11 @@ public class SimpleUserToken implements UserToken {
 
     public static SimpleUserToken of(Map<String, Object> map) {
         Object authentication = map.get("authentication");
-        if (authentication instanceof Authentication) {
-            return FastBeanCopier.copy(map, new SimpleAuthenticationUserToken(((Authentication) authentication)));
-        }
-        return FastBeanCopier.copy(map, new SimpleUserToken());
+        SimpleUserToken token = authentication instanceof Authentication auth
+            ? new SimpleAuthenticationUserToken(auth) : new SimpleUserToken();
+        FastBeanCopier.copy(map, token);
+        token.sessionRevision = (String) map.get("sessionRevision");
+        return token;
     }
 
     public TokenState getState() {

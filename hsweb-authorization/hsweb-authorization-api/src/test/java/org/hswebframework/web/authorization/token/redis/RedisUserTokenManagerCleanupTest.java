@@ -35,11 +35,11 @@ import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -66,6 +66,8 @@ public class RedisUserTokenManagerCleanupTest {
         resources = DefaultClientResources.builder().ioThreadPoolSize(2).computationThreadPoolSize(2).build();
         RedisStandaloneConfiguration server = new RedisStandaloneConfiguration(
             System.getProperty("test.redis.host", "127.0.0.1"), Integer.getInteger("test.redis.port", 16389));
+        String password = System.getenv("JETLINKS_TEST_REDIS_PASSWORD");
+        if (password != null && !password.isEmpty()) server.setPassword(password);
         factory = new LettuceConnectionFactory(server, LettuceClientConfiguration.builder()
             .clientResources(resources).commandTimeout(TIMEOUT).build());
         factory.afterPropertiesSet();
@@ -99,7 +101,11 @@ public class RedisUserTokenManagerCleanupTest {
         String token = token("expired");
         UserToken snapshot = manager.signIn(token, "test", id, 60_000).block(TIMEOUT);
         manager.setLocalCache(new HashMap<>(Collections.singletonMap(token, (SimpleUserToken) snapshot)));
-        redis.expireAt(tokenKey(token), Instant.EPOCH).block(TIMEOUT);
+        // Wait for actual TTL expiry before asserting what index reconciliation does.
+        assertTrue(redis.expire(tokenKey(token), Duration.ofMillis(25)).block(TIMEOUT));
+        StepVerifier.create(Mono.defer(() -> redis.hasKey(tokenKey(token)))
+            .filter(exists -> !exists).repeatWhenEmpty(100, times -> times.delayElements(Duration.ofMillis(10))))
+            .expectNext(false).verifyComplete();
 
         manager.checkExpiredToken().block(TIMEOUT);
         assertFalse(redis.hasKey(userKey(id)).block(TIMEOUT));
@@ -130,11 +136,11 @@ public class RedisUserTokenManagerCleanupTest {
     }
 
     @Test
-    public void userQueriesUseCursorAndOnlyReturnOwnedTokens() {
+    public void userQueriesUseBoundedSnapshotsAndOnlyReturnOwnedTokens() {
         ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
         ReactiveSetOperations<Object, Object> checkedSets = proxy(ReactiveSetOperations.class, (method, args) -> {
-            if ("members".equals(method.getName())) {
-                throw new AssertionError("SMEMBERS must not be used");
+            if ("members".equals(method.getName()) || "scan".equals(method.getName())) {
+                throw new AssertionError("Unbounded reads and cursor enumeration must not be used");
             }
             return invoke(sets, method, args);
         });
@@ -193,10 +199,10 @@ public class RedisUserTokenManagerCleanupTest {
             return result;
         });
         ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
-        AtomicInteger scans = new AtomicInteger();
+        AtomicInteger batches = new AtomicInteger();
         ReactiveSetOperations<Object, Object> interceptedSets = proxy(ReactiveSetOperations.class, (method, args) -> {
-            if ("members".equals(method.getName())) throw new AssertionError("SMEMBERS must not be used");
-            if ("scan".equals(method.getName())) scans.incrementAndGet();
+            if ("members".equals(method.getName()) || "scan".equals(method.getName())) throw new AssertionError("Unbounded reads and cursor enumeration must not be used");
+            if ("pop".equals(method.getName())) batches.incrementAndGet();
             return invoke(sets, method, args);
         });
         ReactiveRedisOperations<Object, Object> operations = proxy(ReactiveRedisOperations.class, (method, args) -> {
@@ -219,7 +225,7 @@ public class RedisUserTokenManagerCleanupTest {
         }
         completed.get(20, TimeUnit.SECONDS);
         assertTrue(maximum.get() <= 16);
-        assertTrue(scans.get() >= 3);
+        assertTrue(batches.get() >= 15);
         for (int user = 0; user < 3; user++) assertFalse(redis.hasKey(userKey(id + user)).block(TIMEOUT));
     }
 
@@ -270,7 +276,6 @@ public class RedisUserTokenManagerCleanupTest {
         });
         ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
         ReactiveSetOperations<Object, Object> observedSets = proxy(ReactiveSetOperations.class, (method, args) -> {
-            if ("scan".equals(method.getName()) && userKey(id).equals(args[0])) return Flux.just(resigned, valid);
             Object result = invoke(sets, method, args);
             if ("remove".equals(method.getName()) && userKey(id).equals(args[0])) {
                 removals.incrementAndGet();
@@ -466,6 +471,171 @@ public class RedisUserTokenManagerCleanupTest {
         } finally {
             manager.close();
             VirtualTimeScheduler.reset();
+        }
+    }
+
+    @Test
+    public void returnsEveryDistinctMemberAtBatchBoundaries() {
+        RedisUserTokenIndex index = new RedisUserTokenIndex(redis);
+        for (int n : new int[]{0, 1, 127, 128, 129, 256, 257, 300, 550, 1025}) {
+            String key = userKey(id + "-" + n);
+            List<String> expected = java.util.stream.IntStream.range(0, n)
+                .mapToObj(i -> token("member-" + i)).toList();
+            if (n > 0) redis.opsForSet().add(key, expected.toArray()).block(TIMEOUT);
+            List<String> actual = index.members(key).collectList().block(TIMEOUT);
+            assertEquals(n, actual.size());
+            assertEquals(new HashSet<>(expected), new HashSet<>(actual));
+        }
+    }
+
+    @Test
+    public void snapshotSurvivesEqualSizeReplacementAndIsFreedOnCancel() {
+        String key = userKey(id);
+        List<String> initial = java.util.stream.IntStream.range(0, 550).mapToObj(i -> token("member-" + i)).toList();
+        redis.opsForSet().add(key, initial.toArray()).block(TIMEOUT);
+        AtomicReference<Object> snapshot = new AtomicReference<>();
+        ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
+        ReactiveSetOperations<Object, Object> observed = proxy(ReactiveSetOperations.class, (method, args) -> {
+            Object result = invoke(sets, method, args);
+            if ("pop".equals(method.getName()) && snapshot.compareAndSet(null, args[0])) {
+                return sets.remove(key, initial.get(0)).then(sets.add(key, token("replacement")))
+                    .thenMany((Flux<?>) result);
+            }
+            return result;
+        });
+        RedisUserTokenIndex index = new RedisUserTokenIndex(withSets(observed));
+        assertEquals(new HashSet<>(initial), index.members(key).collect(java.util.stream.Collectors.toSet()).block(TIMEOUT));
+        assertTrue(sets.isMember(key, token("replacement")).block(TIMEOUT));
+        assertFalse(redis.hasKey(snapshot.get()).block(TIMEOUT));
+        snapshot.set(null);
+        StepVerifier.create(index.members(key).take(1)).expectNextCount(1).verifyComplete();
+        assertNotNull(snapshot.get());
+        StepVerifier.create(Mono.defer(() -> redis.hasKey(snapshot.get()))
+            .filter(exists -> !exists).repeatWhenEmpty(100, times -> times.delayElements(Duration.ofMillis(10))))
+            .expectNext(false).verifyComplete();
+    }
+
+    @Test
+    public void missingSnapshotIsAnErrorAndLeavesSourceIntact() {
+        String key = userKey(id);
+        Object[] members = java.util.stream.IntStream.range(0, 300).mapToObj(i -> token("member-" + i)).toArray();
+        redis.opsForSet().add(key, members).block(TIMEOUT);
+        ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
+        AtomicInteger reads = new AtomicInteger();
+        ReactiveSetOperations<Object, Object> interrupted = proxy(ReactiveSetOperations.class, (method, args) -> {
+            Object result = invoke(sets, method, args);
+            if ("pop".equals(method.getName()) && reads.incrementAndGet() == 2) {
+                return redis.delete(args[0]).thenMany((Flux<?>) result);
+            }
+            return result;
+        });
+        StepVerifier.create(new RedisUserTokenIndex(withSets(interrupted)).members(key))
+            .expectNextCount(128).expectErrorMessage("Incomplete user index snapshot").verify(TIMEOUT);
+        assertEquals(Long.valueOf(300), sets.size(key).block(TIMEOUT));
+    }
+
+    @Test
+    public void concurrentQueriesReconciliationAndBulkStateUseCompleteSnapshots() {
+        RedisUserTokenManager writer = manager(redis);
+        RedisUserTokenManager reader = manager(redis);
+        Duration timeout = Duration.ofSeconds(60);
+        List<String> tokens = java.util.stream.IntStream.range(0, 300).mapToObj(i -> token("session-" + i)).toList();
+        Flux.fromIterable(tokens).flatMap(t -> writer.signIn(t, "test", id, 300_000), 24).then().block(timeout);
+        redis.opsForSet().add(userKey(id), token("missing")).block(TIMEOUT);
+        Mono.when(Flux.range(0, 4).flatMap(i -> reader.getByUserId(id).map(UserToken::getToken)
+                .collectList().doOnNext(actual -> {
+                    assertEquals(tokens.size(), actual.size());
+                    assertEquals(new HashSet<>(tokens), new HashSet<>(actual));
+                }), 4), writer.checkExpiredToken(), writer.changeUserState(id, TokenState.lock)).block(timeout);
+        assertEquals(Long.valueOf(300), redis.opsForSet().size(userKey(id)).block(TIMEOUT));
+        assertEquals(Long.valueOf(300), reader.getByUserId(id).filter(t -> t.getState() == TokenState.lock)
+            .count().block(timeout));
+        Mono.when(writer.signOutByUserId(id), reader.signOutByUserId(id)).block(timeout);
+        assertFalse(redis.hasKey(userKey(id)).block(TIMEOUT));
+        assertEquals(Long.valueOf(0), Flux.fromIterable(tokens).flatMap(t -> redis.hasKey(tokenKey(t)), 16)
+            .filter(Boolean::booleanValue).count().block(timeout));
+    }
+
+    @Test
+    public void signingInDuringBulkLogoutDoesNotLoseNewOrReissuedSessions() {
+        RedisUserTokenManager writer = manager(redis);
+        String old = token("old");
+        String resigned = token("resigned");
+        String fresh = token("new");
+        for (String t : List.of(old, resigned)) writer.signIn(t, "test", id, 60_000).block(TIMEOUT);
+        AtomicBoolean replaced = new AtomicBoolean();
+        ReactiveSetOperations<Object, Object> sets = redis.opsForSet();
+        ReactiveSetOperations<Object, Object> intercepted = proxy(ReactiveSetOperations.class, (method, args) -> {
+            Object result = invoke(sets, method, args);
+            if ("remove".equals(method.getName()) && Arrays.asList((Object[]) args[1]).contains(resigned)
+                && replaced.compareAndSet(false, true)) {
+                return writer.signIn(resigned, "test", id, 60_000)
+                    .then(writer.signIn(fresh, "test", id, 60_000)).then((Mono<?>) result);
+            }
+            return result;
+        });
+        manager(withSets(intercepted)).signOutByUserId(id).block(TIMEOUT);
+        assertTrue(replaced.get());
+        assertFalse(redis.hasKey(tokenKey(old)).block(TIMEOUT));
+        assertEquals(java.util.Set.of(resigned, fresh),
+            writer.getByUserId(id).map(UserToken::getToken).collect(java.util.stream.Collectors.toSet()).block(TIMEOUT));
+    }
+
+    @Test
+    public void reissuedTokenWithIdenticalTimestampSurvivesStaleStateChangeAndLogout() {
+        RedisUserTokenManager writer = manager(redis);
+        String token = token("same-ms");
+        for (boolean logout : List.of(false, true)) {
+            UserToken original = writer.signIn(token, "test", id, 60_000).block(TIMEOUT);
+            AtomicBoolean replaced = new AtomicBoolean();
+            ReactiveRedisOperations<Object, Object> delayed = proxy(ReactiveRedisOperations.class, (method, args) -> {
+                Object result = invoke(redis, method, args);
+                if ("execute".equals(method.getName()) && args.length == 5 && replaced.compareAndSet(false, true)) {
+                    return writer.signIn(token, "test", id, 60_000)
+                        .then(redis.opsForHash().put(tokenKey(token), "signInTime", original.getSignInTime()))
+                        .thenMany((Flux<?>) result);
+                }
+                return result;
+            });
+            RedisUserTokenManager stale = manager(delayed);
+            (logout ? stale.signOutByUserId(id) : stale.changeUserState(id, TokenState.lock)).block(TIMEOUT);
+            assertTrue(replaced.get());
+            long newerRequest = original.getLastRequestTime() + 1234;
+            redis.opsForHash().put(tokenKey(token), "lastRequestTime", newerRequest).block(TIMEOUT);
+            writer.touchToken(original).block(TIMEOUT);
+            assertEquals(newerRequest, redis.opsForHash().get(tokenKey(token), "lastRequestTime").block(TIMEOUT));
+            assertEquals(TokenState.normal, writer.getByUserId(id).single().block(TIMEOUT).getState());
+        }
+    }
+
+    @Test
+    public void handlesOldHashesAndOnlyOfflinesMatchingTokenTypes() {
+        RedisUserTokenManager manager = manager(redis);
+        String old = token("old");
+        String other = token("other");
+        manager.signIn(old, "web", id, 60_000).block(TIMEOUT);
+        redis.opsForHash().remove(tokenKey(old), "sessionRevision").block(TIMEOUT);
+        manager.signIn(other, "app", id, 60_000).block(TIMEOUT);
+        manager.setAllopatricLoginMode(org.hswebframework.web.authorization.token.AllopatricLoginMode.offlineOther);
+        manager.signIn(token("new"), "web", id, 60_000).block(TIMEOUT);
+        var sessions = manager.getByUserId(id).collectMap(UserToken::getToken, UserToken::getState).block(TIMEOUT);
+        assertEquals(TokenState.offline, sessions.get(old));
+        assertEquals(TokenState.normal, sessions.get(other));
+        assertEquals(TokenState.normal, sessions.get(token("new")));
+        manager.signOutByUserId(id).block(TIMEOUT);
+        assertFalse(redis.hasKey(userKey(id)).block(TIMEOUT));
+    }
+
+    @Test
+    public void copiesUseTheSerializedSourceSlotAndSeparateNamespace() {
+        for (var context : List.of(redis.getSerializationContext(), RedisSerializationContext.java())) {
+            RedisUserTokenIndex index = new RedisUserTokenIndex(new ReactiveRedisTemplate<>(factory, context));
+            for (String key : List.of(userKey(id), userKey("{tenant}:中文"), userKey("x{}y"))) {
+                String copy = index.snapshotKey(key);
+                assertFalse(copy.contains("user-token-user:"));
+                assertTrue(org.springframework.data.redis.connection.ClusterSlotHashUtil.isSameSlotForAllKeys(
+                    context.getKeySerializationPair().write(key), context.getKeySerializationPair().write(copy)));
+            }
         }
     }
 
