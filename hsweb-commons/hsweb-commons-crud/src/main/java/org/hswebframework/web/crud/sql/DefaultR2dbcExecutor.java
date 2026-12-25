@@ -15,6 +15,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.r2dbc.connection.ConnectionFactoryUtils;
 import org.springframework.transaction.ReactiveTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.DefaultTransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.reactive.TransactionalOperator;
@@ -34,7 +36,7 @@ import java.util.function.Function;
  * 使用 Spring 管理连接和事务的响应式 SQL 执行器。
  * 位置模式保留原生占位符；名称模式按配置改写并绑定普通参数，保留具名参数的重复引用。
  */
-public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
+public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor implements ReactiveSchemaInitializer {
 
     @Autowired
     @Setter
@@ -157,10 +159,23 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor {
         // 连接由 doInConnection 和 Spring 事务同步管理。
     }
 
+    private static final Object SCHEMA_INITIALIZATION = new Object();
+
     @Override
     @Transactional(rollbackFor = Throwable.class, propagation = Propagation.REQUIRES_NEW, transactionManager = TransactionManagers.reactiveTransactionManager)
+    public Mono<Void> initializeSchema(Mono<Void> initialization) {
+        return initialization.contextWrite(context -> context.put(SCHEMA_INITIALIZATION, this));
+    }
+
+    @Override
     public Mono<Void> execute(SqlRequest request) {
-        return super.execute(request);
+        Mono<Void> execute = super.execute(request);
+        if (transactionManager == null) return execute;
+        return Mono.deferContextual(context -> {
+            if (context.getOrDefault(SCHEMA_INITIALIZATION, null) == this) return execute;
+            var definition = new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            return TransactionalOperator.create(transactionManager, definition).transactional(execute);
+        });
     }
 
     @Override

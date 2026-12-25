@@ -4,6 +4,12 @@
 [![Build Status](https://api.travis-ci.com/hs-web/hsweb-framework.svg?branch=4.0.x)](https://travis-ci.com/hs-web/hsweb-framework)
 [![License](https://img.shields.io/badge/license-Apache%202-4EB1BA.svg?style=flat-square)](https://www.apache.org/licenses/LICENSE-2.0.html)
 
+## 多实例自动建表
+
+使用默认 R2DBC 执行器时，若 EasyORM 的 schema 已注册原生事务键锁，自动建表会在同一事务中按 schema 加锁、刷新本批目标表的结构并按差异建表或补列。标识符以 EasyORM 的目录名称为准。未注册原生锁时沿用原初始化方式，不使用预置锁表。原生加锁失败或等待超时会中止初始化，不能降级为无锁执行。
+
+所有参与并行初始化的节点须使用相同锁协议和支持事务 DDL 的数据库。升级时停止旧节点的自动建表或错开启动，不兼容的结构变更应提前迁移。关闭自动建表时不会获取锁。
+
 # 功能,特性
 
 - [x] 基于[r2dbc](https://github.com/r2dbc) ,[easy-orm](https://github.com/hs-web/hsweb-easy-orm/tree/4.0.x) 的通用响应式CRUD
