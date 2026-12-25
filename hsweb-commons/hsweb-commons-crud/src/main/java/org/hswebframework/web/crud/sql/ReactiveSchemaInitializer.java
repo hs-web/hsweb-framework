@@ -2,8 +2,8 @@ package org.hswebframework.web.crud.sql;
 
 import reactor.core.publisher.Mono;
 
-/** 在同一个数据库事务中协调同一 schema 的结构读取与变更。 */
+/** 让整个初始化流程共用同一事务连接，避免逐条 DDL 再开启独立事务。 */
 public interface ReactiveSchemaInitializer {
 
-    Mono<Void> initializeSchema(String schema, Mono<Void> initialization);
+    Mono<Void> initializeSchema(Mono<Void> initialization);
 }

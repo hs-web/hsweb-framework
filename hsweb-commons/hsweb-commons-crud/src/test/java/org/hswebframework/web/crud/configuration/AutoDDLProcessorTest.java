@@ -6,6 +6,7 @@ import io.r2dbc.spi.ConnectionFactories;
 import org.hswebframework.ezorm.rdb.executor.reactive.ReactiveSqlExecutor;
 import org.hswebframework.ezorm.rdb.metadata.JdbcDataType;
 import org.hswebframework.ezorm.rdb.operator.DefaultDatabaseOperator;
+import org.hswebframework.ezorm.rdb.operator.dml.query.ReactiveKeyLock;
 import org.hswebframework.web.api.crud.entity.TransactionManagers;
 import org.hswebframework.web.crud.sql.DefaultR2dbcExecutor;
 import org.hswebframework.web.crud.sql.ReactiveSchemaInitializer;
@@ -14,6 +15,7 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.r2dbc.connection.R2dbcTransactionManager;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -33,6 +35,32 @@ public class AutoDDLProcessorTest {
     static class Config {
     }
 
+    @Test
+    public void nativeLockIsSelectedBySchemaAndCannotFailOpen() {
+        try (var context = instance("r2dbc:h2:mem:///ddl_lock")) {
+            var properties = new EasyormProperties();
+            properties.setDialect("h2");
+            properties.setDefaultSchema("PUBLIC");
+            var database = properties.createDatabaseMetadata();
+            database.addFeature(context.getBean(ReactiveSqlExecutor.class));
+            var schema = database.getSchema("PUBLIC").orElseThrow();
+            var table = schema.newTable("before_create");
+            var processor = new AutoDDLProcessor();
+            processor.setOperator(DefaultDatabaseOperator.of(database));
+            schema.addFeature((ReactiveKeyLock) (target, ids) -> {
+                assertEquals(table, target);
+                assertEquals(1, ids.size());
+                return TransactionSynchronizationManager.forCurrentTransaction()
+                    .filter(TransactionSynchronizationManager::isActualTransactionActive)
+                    .switchIfEmpty(Mono.error(new AssertionError("Expected an active transaction")))
+                    .thenReturn(0);
+            });
+            StepVerifier.create(processor.initializeTables(Flux.just(table)))
+                        .expectErrorMessage("Incomplete key lock acquisition")
+                        .verify(TIMEOUT);
+        }
+    }
+
     // 两个独立实例各自只允许一个连接，验证事务锁覆盖重新读取、补列和提交。
     @Test
     public void concurrentStartupOnPostgres() {
@@ -45,7 +73,7 @@ public class AutoDDLProcessorTest {
                 Mono.when(initialize(first, name, "id"), initialize(second, name, "id")).block(TIMEOUT);
                 Mono.when(initialize(first, name, "id", "a"), initialize(second, name, "id", "b")).block(TIMEOUT);
                 var initializer = first.getBean(ReactiveSchemaInitializer.class);
-                StepVerifier.create(initializer.initializeSchema("public", client.sql("alter table " + name + " add c int")
+                StepVerifier.create(initializer.initializeSchema(client.sql("alter table " + name + " add c int")
                     .then().then(client.sql("alter table " + name + " add id int").then())))
                     .expectError().verify(TIMEOUT);
                 initialize(second, name, "id", "a", "b").block(TIMEOUT);

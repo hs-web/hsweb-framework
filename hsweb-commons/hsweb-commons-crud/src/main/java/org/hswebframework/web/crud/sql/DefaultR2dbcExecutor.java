@@ -161,13 +161,10 @@ public class DefaultR2dbcExecutor extends R2dbcReactiveSqlExecutor implements Re
 
     private static final Object SCHEMA_INITIALIZATION = new Object();
 
-    /** PostgreSQL 事务锁随提交或回滚释放。结构加载和变更复用同一连接，单连接池也可启动。 */
     @Override
     @Transactional(rollbackFor = Throwable.class, propagation = Propagation.REQUIRES_NEW, transactionManager = TransactionManagers.reactiveTransactionManager)
-    public Mono<Void> initializeSchema(String schema, Mono<Void> initialization) {
-        return select("select 1 as acquired from pg_advisory_xact_lock(hashtext('hsweb.auto-ddl'), hashtext(?))", schema)
-            .then(initialization)
-            .contextWrite(context -> context.put(SCHEMA_INITIALIZATION, this));
+    public Mono<Void> initializeSchema(Mono<Void> initialization) {
+        return initialization.contextWrite(context -> context.put(SCHEMA_INITIALIZATION, this));
     }
 
     @Override
