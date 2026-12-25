@@ -4,6 +4,10 @@
 [![Build Status](https://api.travis-ci.com/hs-web/hsweb-framework.svg?branch=4.0.x)](https://travis-ci.com/hs-web/hsweb-framework)
 [![License](https://img.shields.io/badge/license-Apache%202-4EB1BA.svg?style=flat-square)](https://www.apache.org/licenses/LICENSE-2.0.html)
 
+## 多实例自动建表
+
+使用默认 R2DBC 执行器和 PostgreSQL 时，EasyORM 自动建表按数据库中的 schema 串行初始化。实例取得事务级建议锁后重新读取本批表的列和索引，在同一事务内按差异建表或补齐结构。提交、回滚和断开连接都会释放锁。关闭自动建表时不获取锁。并行升级应使用兼容的映射，破坏性变更需要提前迁移。
+
 # 功能,特性
 
 - [x] 基于[r2dbc](https://github.com/r2dbc) ,[easy-orm](https://github.com/hs-web/hsweb-easy-orm/tree/4.0.x) 的通用响应式CRUD
