@@ -3,6 +3,7 @@ package org.hswebframework.web.crud.service;
 import org.hswebframework.web.api.crud.entity.TreeSortSupportEntity;
 import org.hswebframework.web.id.IDGenerator;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.util.*;
 
@@ -11,7 +12,13 @@ public class ReactiveTreeSortServiceHelper<E extends TreeSortSupportEntity<PK>, 
     private final ReactiveTreeSortEntityService<E, PK> service;
 
     public  ReactiveTreeSortServiceHelper(ReactiveTreeSortEntityService<E, PK> service) {
+        super(service.treeNodeCustomizer());
         this.service = service;
+    }
+
+    @Override
+    protected Mono<Void> prepareDescendants(Collection<PK> ids) {
+        return service.prepareTreeDescendants(ids);
     }
 
     Flux<E> prepareUpdate(Flux<E> source) {

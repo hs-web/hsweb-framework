@@ -13,6 +13,7 @@ public class SyncTreeSortServiceHelper<E extends TreeSortSupportEntity<PK>, PK> 
     private final TreeSortEntityService<E, PK> service;
 
     public SyncTreeSortServiceHelper(TreeSortEntityService<E, PK> service) {
+        super(service.treeNodeCustomizer());
         this.service = service;
     }
 

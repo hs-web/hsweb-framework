@@ -29,6 +29,11 @@ import java.util.stream.Collectors;
 public interface TreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
     extends CrudService<E, K> {
 
+    /** 按需启用业务派生字段，默认沿用原有树处理。 */
+    default TreeNodeCustomizer<E> treeNodeCustomizer() {
+        return null;
+    }
+
     @Transactional(transactionManager = TransactionManagers.jdbcTransactionManager)
     default List<E> queryResultToTree(QueryParamEntity paramEntity) {
         return TreeSupportEntity
@@ -111,7 +116,18 @@ public interface TreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
         return helper
             .prepare(Flux.fromIterable(entities))
             .buffer(getBufferSize())
-            .map(getRepository()::save)
+            .concatMap(batch -> Flux.fromIterable(batch)
+                .bufferUntilChanged(helper::isImplicit)
+                .map(group -> {
+                    if (!helper.isImplicit(group.get(0))) {
+                        return getRepository().save(group);
+                    }
+                    int updated = 0;
+                    for (E node : group) {
+                        updated += getRepository().updateById(node.getId(), helper.getUpdateData(node));
+                    }
+                    return SaveResult.of(0, updated);
+                }))
             .reduce(SaveResult::merge)
             .blockOptional()
             .orElse(SaveResult.of(0,0));

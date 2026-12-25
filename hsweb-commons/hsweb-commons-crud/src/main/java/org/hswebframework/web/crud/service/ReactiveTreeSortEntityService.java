@@ -33,6 +33,16 @@ import java.util.function.Predicate;
 public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
     extends ReactiveCrudService<E, K> {
 
+    /** 启用派生字段后，在首笔写入前校验将一同更新的隐式下级。 */
+    default Mono<Void> prepareTreeDescendants(Collection<K> ids) {
+        return Mono.empty();
+    }
+
+    /** 按需启用业务派生字段，默认沿用原有树处理。 */
+    default TreeNodeCustomizer<E> treeNodeCustomizer() {
+        return null;
+    }
+
     /**
      * 动态查询并将查询结构转为树形结构
      *
@@ -219,7 +229,18 @@ public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K
             ReactiveTreeSortServiceHelper<E, K> helper = new ReactiveTreeSortServiceHelper<>(this);
             return helper.prepare(Flux.from(entityPublisher))
                 .buffer(getBufferSize())
-                .concatMap(getRepository()::save)
+                .concatMap(batch -> {
+                    if (batch.stream().noneMatch(helper::isImplicit)) {
+                        return getRepository().save(batch);
+                    }
+                    return Flux.fromIterable(batch)
+                        .bufferUntilChanged(helper::isImplicit)
+                        .concatMap(group -> helper.isImplicit(group.get(0))
+                            ? Flux.fromIterable(group)
+                                .concatMap(row -> getRepository().updateById(row.getId(), helper.getUpdateData(row)))
+                                .map(count -> SaveResult.of(0, count))
+                            : getRepository().save(group));
+                })
                 .reduce(SaveResult::merge);
         });
         return TransactionUtils.tryRunInTransaction(operation, new DefaultTransactionDefinition());
