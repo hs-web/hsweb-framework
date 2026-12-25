@@ -113,21 +113,10 @@ public interface TreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
     @Transactional(rollbackFor = Throwable.class, transactionManager = TransactionManagers.jdbcTransactionManager)
     default SaveResult save(List<E> entities) {
         SyncTreeSortServiceHelper<E, K> helper = new SyncTreeSortServiceHelper<>(this);
-        return helper
-            .prepare(Flux.fromIterable(entities))
-            .buffer(getBufferSize())
-            .concatMap(batch -> Flux.fromIterable(batch)
-                .bufferUntilChanged(helper::isImplicit)
-                .map(group -> {
-                    if (!helper.isImplicit(group.get(0))) {
-                        return getRepository().save(group);
-                    }
-                    int updated = 0;
-                    for (E node : group) {
-                        updated += getRepository().updateById(node.getId(), helper.getUpdateData(node));
-                    }
-                    return SaveResult.of(0, updated);
-                }))
+        return helper.writeBatches(helper.prepare(Flux.fromIterable(entities)), getBufferSize())
+            .map(group -> helper.isImplicit(group.get(0))
+                ? SaveResult.of(0, getRepository().updateBatchById(helper.implicitPatches(group)))
+                : getRepository().save(group))
             .reduce(SaveResult::merge)
             .blockOptional()
             .orElse(SaveResult.of(0,0));

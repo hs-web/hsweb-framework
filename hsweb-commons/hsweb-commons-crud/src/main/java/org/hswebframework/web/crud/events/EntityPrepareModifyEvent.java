@@ -28,12 +28,31 @@ public class EntityPrepareModifyEvent<E> extends DefaultAsyncEvent implements Se
 
     private final Map<String, Object> submittedValues;
 
+    @Getter(lombok.AccessLevel.NONE)
+    private final List<Map<String, Object>> submittedRows;
+
+    /** 按 before/after 的下标读取原始提交。普通更新的各行共用同一份提交值。 */
+    public Map<String, Object> getSubmittedValues(int index) {
+        return submittedRows == null ? submittedValues : submittedRows.get(index);
+    }
+
+    /** 批量更新只返回所有行相同的提交项，不把首行的值误用于其它行。 */
+    public Map<String, Object> getSubmittedValues() {
+        return submittedValues;
+    }
+
     public EntityPrepareModifyEvent(List<E> before, List<E> after, Class<E> entityType) {
         this(before, after, entityType, Collections.emptyMap());
     }
 
     /** @since 5.0.3 */
     public EntityPrepareModifyEvent(List<E> before, List<E> after, Class<E> entityType, Map<String, Object> submittedValues) {
+        this(before, after, entityType, submittedValues, null);
+    }
+
+    EntityPrepareModifyEvent(List<E> before, List<E> after, Class<E> entityType,
+                             Map<String, Object> submittedValues, List<Map<String, Object>> submittedRows) {
+        this.submittedRows = submittedRows;
         this.before = before;
         this.after = after;
         this.entityType = entityType;

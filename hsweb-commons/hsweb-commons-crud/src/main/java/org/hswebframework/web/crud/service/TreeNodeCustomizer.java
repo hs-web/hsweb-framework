@@ -13,6 +13,14 @@ public interface TreeNodeCustomizer<E> {
     boolean customize(Context<E> context);
 
     /**
+     * 单节点按 ID 局部更新，且树结构未变化时，是否仍需准备树并执行回调。
+     * 默认保持完整流程。仅在提交不影响任何派生字段时才可返回 false。
+     */
+    default boolean requiresTree(E input, E previous) {
+        return true;
+    }
+
+    /**
      * @param node 当前节点，按 ID 更新时已合并非空输入
      * @param previous 持久化旧值，新节点为 null
      * @param parent 已处理的当前上级，根节点为 null

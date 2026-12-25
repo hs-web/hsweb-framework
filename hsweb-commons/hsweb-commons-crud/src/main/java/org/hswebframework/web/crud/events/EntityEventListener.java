@@ -30,6 +30,7 @@ import reactor.function.Function3;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -47,6 +48,9 @@ public class EntityEventListener implements EventListener, Ordered {
     // 原子列按旧值计算，排除列保留旧值。旧 ORM 的普通更新没有这个可选键。
     static final ContextKey<Map<String, UnaryOperator<Object>>> updateExpressions =
             ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
+    private static final ContextKey<Function<Object, Map<String, Object>>> batchValues =
+        ContextKey.of(MappingContextKeys.BATCH_UPDATE_VALUES);
+    private static final ContextKey<List<Map<String, Object>>> submittedRows = ContextKey.of("entitySubmittedRows");
     private static final ContextKey<Map<String, Object[]>> nativeValues = ContextKey.of("entityNativeValues");
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
 
@@ -199,12 +203,18 @@ public class EntityEventListener implements EventListener, Ordered {
                 .get(MappingContextKeys.columnMapping)
                 .orElseThrow(UnsupportedOperationException::new);
 
-        Map<String, Object> columns = context
-                .get(MappingContextKeys.updateColumnInstance)
-                .orElse(Collections.emptyMap());
+        var common = context.get(MappingContextKeys.updateColumnInstance).orElse(Collections.emptyMap());
+        var batch = context.get(batchValues).orElse(null);
+        List<Map<String, Object>> submitted = batch == null ? null : new ArrayList<>(olds.size());
 
         Map<String, Object[]> projected = null;
         for (Object old : olds) {
+            Map<String, Object> columns = batch == null ? common : batch.apply(old);
+            if (submitted != null) {
+                Map<String, Object> snapshot = new LinkedHashMap<>();
+                columns.forEach((key, value) -> snapshot.put(key, snapshotSubmittedValue(value)));
+                submitted.add(Collections.unmodifiableMap(snapshot));
+            }
             BiFunction<NativeSql, String, Object> evaluate = null;
             Object data = FastBeanCopier.copy(old, mapping.newInstance());
             for (Map.Entry<String, Object> entry : columns.entrySet()) {
@@ -243,6 +253,15 @@ public class EntityEventListener implements EventListener, Ordered {
 
             }
             newValues.add(data);
+        }
+        if (submitted != null && !submitted.isEmpty()) {
+            context.set(submittedRows, List.copyOf(submitted));
+            var shared = new LinkedHashMap<>(submitted.get(0));
+            for (var row : submitted) {
+                shared.entrySet().retainAll(row.entrySet());
+                if (shared.isEmpty()) break;
+            }
+            context.set(submittedValuesContextKey, Collections.unmodifiableMap(shared));
         }
         if (projected != null && !projected.isEmpty()) context.set(nativeValues, projected);
         projectExpressions(olds, newValues, mapping, context);
@@ -346,12 +365,18 @@ public class EntityEventListener implements EventListener, Ordered {
             }
         }));
         projectExpressions(before, after, mapping, ctx);
-        if (before.size() != 1) {
-            return;
+        var batch = ctx.get(batchValues).orElse(null);
+        if (batch != null) {
+            for (int i = 0; i < before.size(); i++) {
+                applyPreparedRow(before.get(i), after.get(i), batch.apply(before.get(i)), mapping, ctx);
+            }
+        } else if (before.size() == 1) {
+            applyPreparedRow(before.get(0), after.get(0), instance, mapping, ctx);
         }
+    }
 
-        Object afterEntity = after.get(0);
-        Object beforeEntity = before.get(0);
+    private void applyPreparedRow(Object beforeEntity, Object afterEntity, Map<String, Object> instance,
+                                  EntityColumnMapping mapping, EventContext ctx) {
         Map<String, Object> copy = new HashMap<>(instance);
         var expressions = ctx.get(updateExpressions).orElse(Collections.emptyMap());
 
@@ -389,7 +414,10 @@ public class EntityEventListener implements EventListener, Ordered {
                 .get(ContextKeys.<DSLUpdate<?, ?>>source())
                 .orElse(null);
 
-        if (operator != null && MapUtils.isNotEmpty(copy)) {
+        if (ctx.get(batchValues).isPresent()) {
+            // 批量更新只移除当前行未映射的项，不能排除其它行的同名列。
+            copy.keySet().forEach(instance::remove);
+        } else if (operator != null && MapUtils.isNotEmpty(copy)) {
             for (Map.Entry<String, Object> entry : copy.entrySet()) {
                 Object val = entry.getValue();
                 if (val instanceof NullValue || val instanceof NativeSql) {
@@ -417,7 +445,7 @@ public class EntityEventListener implements EventListener, Ordered {
             Class entityType = (Class) mapping.getEntityType();
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)) {
                 block(sendUpdateEvent(before, after, entityType,
-                    (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context))));
+                    (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context), context.get(submittedRows).orElse(null))));
             }
         }
     }
@@ -469,16 +497,16 @@ public class EntityEventListener implements EventListener, Ordered {
 
                     // 同步监听器可直接编辑实体，无需注册异步任务。
                     return sendUpdateEvent(rows, changed, entityType,
-                        (old, fresh, type) -> new EntityPrepareModifyEvent(old, fresh, type, submittedValues(context)))
+                        (old, fresh, type) -> new EntityPrepareModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))
                         .then(Mono.fromRunnable(() -> prepareUpdateInstance(rows, changed, context)));
                 })));
             if (before) {
                 holder.invoke(doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
-                    (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context)))));
+                    (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))));
             }
             if (after) {
                 holder.after(result -> doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
-                    (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context)))));
+                    (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))));
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
@@ -494,7 +522,7 @@ public class EntityEventListener implements EventListener, Ordered {
 
                 // prepare
                 if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare)) {
-                    EntityPrepareModifyEvent event = new EntityPrepareModifyEvent(before, after, entityType, submittedValues(context));
+                    EntityPrepareModifyEvent event = new EntityPrepareModifyEvent(before, after, entityType, submittedValues(context), context.get(submittedRows).orElse(null));
                     block(
                             sendUpdateEvent(before,
                                     after,
@@ -509,7 +537,7 @@ public class EntityEventListener implements EventListener, Ordered {
                     block(sendUpdateEvent(before,
                             after,
                             entityType,
-                            (old, fresh, entityType0) -> new EntityBeforeModifyEvent(old, fresh, entityType0, submittedValues(context))));
+                            (old, fresh, entityType0) -> new EntityBeforeModifyEvent(old, fresh, entityType0, submittedValues(context), context.get(submittedRows).orElse(null))));
                 }
 
             }

@@ -70,10 +70,14 @@ public class ValidateEventListener implements EventListener, Ordered {
             }
 
         } else if (type == MappingEventTypes.update_before) {
-            context.get(MappingContextKeys.instance)
-                   .filter(Entity.class::isInstance)
-                   .map(Entity.class::cast)
-                   .ifPresent(entity -> entity.tryValidate(UpdateGroup.class));
+            Object input = context.get(MappingContextKeys.instance).orElse(null);
+            if (input instanceof Entity entity) {
+                entity.tryValidate(UpdateGroup.class);
+            } else if (input instanceof java.util.Collection<?> rows) {
+                for (Object row : rows) {
+                    if (row instanceof Entity entity) entity.tryValidate(UpdateGroup.class);
+                }
+            }
         }
     }
 

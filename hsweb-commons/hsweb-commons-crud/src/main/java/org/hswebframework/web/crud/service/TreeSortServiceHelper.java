@@ -249,6 +249,21 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
         return customizer != null && !thisTime.containsKey(node.getId());
     }
 
+    // 先分隔显式输入和联动下级，再独立切批，避免根节点挤占首批下级的名额。
+    Flux<List<E>> writeBatches(Flux<E> prepared, int size) {
+        if (customizer == null) return prepared.buffer(size);
+        return prepared.windowUntilChanged(this::isImplicit)
+            .concatMap(window -> window.buffer(size), 1);
+    }
+
+    Map<PK, E> implicitPatches(List<E> nodes) {
+        Map<PK, E> patches = new LinkedHashMap<>();
+        for (E node : nodes) {
+            patches.put(node.getId(), getUpdateData(node));
+        }
+        return patches;
+    }
+
     protected E getUpdateData(E node) {
         E patch = updateData.get(node.getId());
         if (patch == null && isImplicit(node)) {
