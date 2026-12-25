@@ -38,7 +38,7 @@ public class AutoDDLProcessorTest {
     public void concurrentStartupOnPostgres() {
         String url = System.getenv("HS_TEST_R2DBC_URL");
         assumeTrue(url != null && url.startsWith("r2dbc:postgresql:"));
-        String name = "ddl_" + UUID.randomUUID().toString().replace("-", "");
+        String name = "Ddl_" + UUID.randomUUID().toString().replace("-", "");
         try (var first = instance(url); var second = instance(url)) {
             var client = DatabaseClient.create(first.getBean(ConnectionPool.class));
             try {
@@ -50,10 +50,27 @@ public class AutoDDLProcessorTest {
                     .expectError().verify(TIMEOUT);
                 initialize(second, name, "id", "a", "b").block(TIMEOUT);
                 assertEquals(3L, client.sql("select column_name from information_schema.columns " +
-                    "where table_schema = 'public' and table_name = '" + name + "'")
+                    "where table_schema = 'public' and table_name = '" + name.toLowerCase(java.util.Locale.ROOT) + "'")
                     .fetch().all().count().block(TIMEOUT).longValue());
             } finally {
                 client.sql("drop table if exists " + name).then().block(TIMEOUT);
+            }
+        }
+    }
+
+    @Test
+    public void quotedIdentifiersKeepTheirCase() {
+        String url = System.getenv("HS_TEST_R2DBC_URL");
+        assumeTrue(url != null && url.startsWith("r2dbc:postgresql:"));
+        String name = "Quoted_" + UUID.randomUUID().toString().replace("-", "");
+        String quoted = "\"" + name + "\"";
+        try (var first = instance(url); var second = instance(url)) {
+            var client = DatabaseClient.create(first.getBean(ConnectionPool.class));
+            try {
+                Mono.when(initialize(first, quoted, "id"), initialize(second, quoted, "id", "added")).block(TIMEOUT);
+                client.sql("select added from " + quoted).then().block(TIMEOUT);
+            } finally {
+                client.sql("drop table if exists " + quoted).then().block(TIMEOUT);
             }
         }
     }

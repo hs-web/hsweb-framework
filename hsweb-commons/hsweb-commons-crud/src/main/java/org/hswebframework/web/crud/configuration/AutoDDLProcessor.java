@@ -4,6 +4,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.hswebframework.ezorm.core.utils.StringUtils;
 import org.hswebframework.ezorm.rdb.executor.SqlRequest;
 import org.hswebframework.ezorm.rdb.metadata.RDBSchemaMetadata;
 import org.hswebframework.ezorm.rdb.metadata.RDBTableMetadata;
@@ -29,6 +30,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 @Getter
@@ -137,13 +139,20 @@ public class AutoDDLProcessor implements InitializingBean {
                          // 预载结构可能早于其他实例的提交。拿到锁后只刷新本批表，保留已装配的其他实体映射。
                          TableMetadataParser parser = schema.findFeatureNow(TableMetadataParser.id);
                          var targets = new HashSet<String>();
-                         group.getValue().forEach(table -> targets.add(table.getName()));
+                         group.getValue().forEach(table -> targets.add(postgresName(table)));
                          var refresh = Flux.defer(parser::parseAllReactive).cast(RDBTableMetadata.class)
-                             .filter(table -> targets.contains(table.getName()))
+                             .filter(table -> targets.contains(table.getRealName()))
                              .doOnNext(schema::addTable);
                          return postgres.initializeSchema(schema.getName(), refresh.thenMany(
                              Flux.fromIterable(group.getValue()).concatMap(this::apply)).then());
                      }).then();
+    }
+
+    // 解析器的逻辑名称可能已经折叠大小写，匹配目录中的实际标识符。
+    private static String postgresName(RDBTableMetadata table) {
+        String name = table.getRealName();
+        String plain = StringUtils.getPlainName(name);
+        return plain.equals(name) && name.equals(table.getName()) ? name.toLowerCase(Locale.ROOT) : plain;
     }
 
     private Mono<Void> initializeConcurrently(Flux<RDBTableMetadata> tables) {
