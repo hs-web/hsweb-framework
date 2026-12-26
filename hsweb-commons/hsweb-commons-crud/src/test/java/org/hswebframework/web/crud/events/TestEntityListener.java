@@ -17,6 +17,8 @@ public class TestEntityListener {
 
     AtomicInteger modified = new AtomicInteger();
     volatile Integer lastModifiedAge;
+    volatile EntityModifyEvent<EventTestEntity> lastModify;
+    volatile EntityBeforeModifyEvent<EventTestEntity> lastBefore;
     AtomicInteger beforeModify = new AtomicInteger();
 
     AtomicInteger saved = new AtomicInteger();
@@ -30,6 +32,8 @@ public class TestEntityListener {
         deleted.set(0);
         modified.set(0);
         lastModifiedAge = null;
+        lastModify = null;
+        lastBefore = null;
         beforeModify.set(0);
         saved.set(0);
         beforeSave.set(0);
@@ -57,6 +61,7 @@ public class TestEntityListener {
     public void handleBeforeDelete(EntityBeforeModifyEvent<EventTestEntity> event) {
         event.async(Mono.fromRunnable(() -> {
             System.out.println(event);
+            lastBefore = event;
             beforeModify.addAndGet(event.getBefore().size());
         }));
     }
@@ -103,7 +108,7 @@ public class TestEntityListener {
         event.async(Mono.fromRunnable(() -> {
             System.out.println(event);
             for (EventTestEntity eventTestEntity : event.getAfter()) {
-                if(eventTestEntity.getName().equals("prepare-xx")){
+                if ("prepare-xx".equals(eventTestEntity.getName())){
                     eventTestEntity.setName("prepare-0");
                     eventTestEntity.setAge(null);
                 }
@@ -114,6 +119,7 @@ public class TestEntityListener {
     public void handleModify(EntityModifyEvent<EventTestEntity> event) {
         event.async(Mono.fromRunnable(() -> {
             System.out.println(event);
+            lastModify = event;
             if (!event.getAfter().isEmpty()) lastModifiedAge = event.getAfter().get(0).getAge();
             modified.addAndGet(event.getAfter().size());
         }));

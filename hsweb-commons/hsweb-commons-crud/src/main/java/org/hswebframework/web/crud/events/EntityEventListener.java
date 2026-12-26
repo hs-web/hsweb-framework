@@ -5,7 +5,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
-import org.hswebframework.ezorm.core.GlobalConfig;
 import org.hswebframework.ezorm.core.Extendable;
 import org.hswebframework.ezorm.core.param.QueryParam;
 import org.hswebframework.ezorm.rdb.events.EventListener;
@@ -17,6 +16,7 @@ import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.mapping.events.ReactiveResultHolder;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
+import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.utils.PropertyUtils;
 import org.hswebframework.web.api.crud.entity.Entity;
 import org.hswebframework.web.bean.FastBeanCopier;
@@ -225,6 +225,11 @@ public class EntityEventListener implements EventListener, Ordered {
                 }
 
                 Object value = entry.getValue();
+                if (batch != null) {
+                    if (value == null) continue;
+                    UpdateAssignments.checkBatchValue(value);
+                    if (value instanceof UpdateAssignments.Expression) continue;
+                }
                 //set null
                 if (value instanceof NullValue) {
                     value = null;
@@ -247,9 +252,7 @@ public class EntityEventListener implements EventListener, Ordered {
                     }
                 }
 
-                GlobalConfig
-                        .getPropertyOperator()
-                        .setProperty(data, column.getAlias(), value);
+                PropertyUtils.setProperty(data, column.getAlias(), value, mapping);
 
             }
             newValues.add(data);
@@ -258,7 +261,12 @@ public class EntityEventListener implements EventListener, Ordered {
             context.set(submittedRows, List.copyOf(submitted));
             var shared = new LinkedHashMap<>(submitted.get(0));
             for (var row : submitted) {
-                shared.entrySet().retainAll(row.entrySet());
+                // 同一列的显式空值可能各自携带独立的 JDBC 类型标记。
+                shared.entrySet().removeIf(entry -> {
+                    Object value = row.get(entry.getKey());
+                    if (value instanceof NullValue && entry.getValue() instanceof NullValue) return false;
+                    return !row.containsKey(entry.getKey()) || !Objects.equals(entry.getValue(), value);
+                });
                 if (shared.isEmpty()) break;
             }
             context.set(submittedValuesContextKey, Collections.unmodifiableMap(shared));
@@ -270,14 +278,30 @@ public class EntityEventListener implements EventListener, Ordered {
 
     private static void projectExpressions(List<Object> before, List<Object> after,
                                            EntityColumnMapping mapping, EventContext context) {
-        context.get(updateExpressions).ifPresent(expressions -> expressions.forEach((name, compute) ->
-            mapping.getColumnByName(name).ifPresent(column -> {
-                String property = column.getAlias();
-                for (int i = 0; i < before.size(); i++) {
-                    Object current = PropertyUtils.getProperty(before.get(i), property, mapping).orElse(null);
-                    PropertyUtils.setProperty(after.get(i), property, compute.apply(current), mapping);
-                }
-            })));
+        var expressions = context.get(updateExpressions).orElse(Collections.emptyMap());
+        var rows = context.get(submittedRows).orElse(null);
+        if (expressions.isEmpty() && rows == null) return;
+        for (int i = 0; i < before.size(); i++) {
+            Object old = before.get(i);
+            Object fresh = after.get(i);
+            expressions.forEach((name, compute) -> project(old, fresh, mapping, name, compute));
+            if (rows != null) {
+                rows.get(i).forEach((name, value) -> {
+                    if (value instanceof UpdateAssignments.Expression expression) {
+                        project(old, fresh, mapping, name, expression);
+                    }
+                });
+            }
+        }
+    }
+
+    private static void project(Object old, Object fresh, EntityColumnMapping mapping,
+                                String name, UnaryOperator<Object> compute) {
+        mapping.getColumnByName(name).ifPresent(column -> {
+            String property = column.getAlias();
+            Object current = PropertyUtils.getProperty(old, property, mapping).orElse(null);
+            PropertyUtils.setProperty(fresh, property, compute.apply(current), mapping);
+        });
     }
 
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
@@ -380,34 +404,22 @@ public class EntityEventListener implements EventListener, Ordered {
         Map<String, Object> copy = new HashMap<>(instance);
         var expressions = ctx.get(updateExpressions).orElse(Collections.emptyMap());
 
-        Map<String, Object> afterMap = FastBeanCopier.copy(afterEntity, new HashMap<>());
-        Map<String, Object> beforeMap = FastBeanCopier.copy(beforeEntity, new HashMap<>());
+        // Bean 转 Map 会丢失 null。遍历映射列，区分 Prepare 清空、显式置空与未提交的空字段。
+        for (var entry : mapping.getColumnPropertyMapping().entrySet()) {
+            RDBColumnMetadata column = mapping.getColumnByName(entry.getKey()).orElse(null);
+            if (column == null || !column.isUpdatable() || column.isPrimaryKey()) continue;
 
-        //设置实体类中指定的字段值
-        for (Map.Entry<String, Object> entry : afterMap.entrySet()) {
-            RDBColumnMetadata column = mapping.getColumnByProperty(entry.getKey()).orElse(null);
-            if (column == null || !column.isUpdatable()) {
-                continue;
-            }
-
-            //原始值
-            String key = copy.containsKey(column.getAlias()) ? column.getAlias() : column.getName();
+            String property = entry.getValue();
+            String key = copy.containsKey(property) ? property : column.getName();
             Object origin = copy.remove(key);
-            //没有指定原始值,说明是通过事件指定的.
-            if (origin == null) {
-                //值相同忽略更新,可能是事件并没有修改这个字段.
-                if (Objects.equals(beforeMap.get(column.getAlias()), entry.getValue()) ||
-                        Objects.equals(beforeMap.get(column.getName()), entry.getValue())) {
-                    continue;
-                }
-            }
-
             // 事件中的预期值不能替代数据库按当前列值执行的表达式。
-            if (origin instanceof NativeSql || expressions.containsKey(column.getName())) {
-                continue;
-            }
-            //设置新的值
-            instance.put(key, entry.getValue());
+            if (origin instanceof NativeSql || origin instanceof UpdateAssignments.Expression
+                || expressions.containsKey(column.getName())) continue;
+
+            Object value = PropertyUtils.getProperty(afterEntity, property, mapping).orElse(null);
+            if (origin == null && Objects.equals(value,
+                    PropertyUtils.getProperty(beforeEntity, property, mapping).orElse(null))) continue;
+            instance.put(key, value == null ? NullValue.of(column.getType()) : value);
         }
 
         DSLUpdate<?, ?> operator = ctx

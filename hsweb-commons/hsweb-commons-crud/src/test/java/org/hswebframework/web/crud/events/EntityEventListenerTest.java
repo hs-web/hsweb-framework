@@ -1,6 +1,8 @@
 package org.hswebframework.web.crud.events;
 
+import org.hswebframework.ezorm.rdb.executor.NullValue;
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
+import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.web.crud.TestApplication;
 import org.hswebframework.web.crud.entity.EventTestEntity;
@@ -132,6 +134,87 @@ public class EntityEventListenerTest {
                 assertEquals(Integer.valueOf(10), row.getAge());
             })
             .verifyComplete();
+    }
+
+    @Test
+    public void batchAssignmentsKeepSubmittedValuesAndProjectEachOldRow() {
+        var left = EventTestEntity.of("original", 7);
+        var right = EventTestEntity.of("other", 12);
+        reactiveRepository.insert(Flux.just(left, right)).block();
+        var one = new EventTestEntity();
+        one.setId(left.getId());
+        var two = new EventTestEntity();
+        two.setId(right.getId());
+        assertEquals(Integer.valueOf(2), reactiveRepository.updateById(Flux.just(two, one), (row, set) -> {
+            if (row == one) {
+                // Prepare 改写普通列并尝试清空表达式列，后者仍按数据库中的旧值自增。
+                set.set(EventTestEntity::getName, "prepare-xx").increment(EventTestEntity::getAge, 3);
+            } else {
+                set.setIfNull(EventTestEntity::getName, "fallback").setNull(EventTestEntity::getAge);
+            }
+        }).block());
+        assertEquals(2, listener.beforeModify.get());
+        assertEquals(2, listener.modified.get());
+        var modified = listener.lastModify;
+        assertTrue(modified.getSubmittedValues().isEmpty());
+        for (int i = 0; i < 2; i++) {
+            var old = modified.getBefore().get(i);
+            var row = modified.getAfter().get(i);
+            var submitted = modified.getSubmittedValues(i);
+            var stored = reactiveRepository.findById(old.getId()).block();
+            assertEquals(old.getId(), row.getId());
+            assertEquals(stored.getAge(), row.getAge());
+            assertEquals(stored.getName(), row.getName());
+            assertEquals(row.getAge(), listener.lastBefore.getAfter().get(i).getAge());
+            assertThrows(UnsupportedOperationException.class, submitted::clear);
+            if (left.getId().equals(old.getId())) {
+                assertEquals(new UpdateAssignments.Increment(3), submitted.get("age"));
+                assertEquals("prepare-xx", submitted.get("name"));
+                assertEquals("prepare-0", row.getName());
+                assertEquals(Integer.valueOf(10), row.getAge());
+            } else {
+                assertTrue(submitted.get("age") instanceof NullValue);
+                assertEquals(new UpdateAssignments.IfNull("fallback"), submitted.get("name"));
+                assertEquals("other", row.getName());
+                assertNull(row.getAge());
+            }
+        }
+    }
+
+    @Test
+    public void sameExplicitNullIsSharedAndNullArithmeticKeepsNull() {
+        var left = EventTestEntity.of("left", null);
+        var right = EventTestEntity.of("right", 4);
+        reactiveRepository.insert(Flux.just(left, right)).block();
+        assertEquals(Integer.valueOf(2), reactiveRepository.updateById(Flux.just(left, right), (row, set) ->
+            set.setNull(EventTestEntity::getName).increment(EventTestEntity::getAge, 2)).block());
+        var submitted = listener.lastModify.getSubmittedValues();
+        assertTrue(submitted.get("name") instanceof NullValue);
+        assertEquals(new UpdateAssignments.Increment(2), submitted.get("age"));
+        for (var row : listener.lastModify.getAfter()) {
+            var stored = reactiveRepository.findById(row.getId()).block();
+            assertNull(row.getName());
+            assertNull(stored.getName());
+            assertEquals(left.getId().equals(row.getId()) ? null : Integer.valueOf(6), row.getAge());
+            assertEquals(row.getAge(), stored.getAge());
+        }
+    }
+
+    @Test
+    public void prepareCanClearUnsubmittedColumnOnlyForChangedRow() {
+        var left = EventTestEntity.of("original", 7);
+        var right = EventTestEntity.of("other", 12);
+        reactiveRepository.insert(Flux.just(left, right)).block();
+        var one = EventTestEntity.of("prepare-xx", null);
+        one.setId(left.getId());
+        var two = EventTestEntity.of("keep", null);
+        two.setId(right.getId());
+        assertEquals(Integer.valueOf(2), reactiveRepository.updateById(Flux.just(one, two)).block());
+        assertNull(reactiveRepository.findById(left.getId()).block().getAge());
+        assertEquals(Integer.valueOf(12), reactiveRepository.findById(right.getId()).block().getAge());
+        for (int i = 0; i < 2; i++) {
+            assertFalse(listener.lastModify.getSubmittedValues(i).containsKey("age"));
+        }
     }
 
     @Test
