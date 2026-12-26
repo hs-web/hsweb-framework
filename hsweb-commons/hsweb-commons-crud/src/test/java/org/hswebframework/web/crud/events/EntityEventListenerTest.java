@@ -182,6 +182,34 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void identicalSqlKeepsEachRowsOriginalParametersAndComputedValue() {
+        var first = EventTestEntity.of("first", null);
+        var second = EventTestEntity.of("second", 7);
+        reactiveRepository.insert(Flux.just(first, second)).block();
+        var a = NativeSql.of("coalesce(age, ?) + ?", 3, 2);
+        var b = NativeSql.of("coalesce(age, ?) + ?", 100, 4);
+        assertEquals(Integer.valueOf(2), reactiveRepository.updateById(Flux.just(second, first), (row, set) -> set
+            .set(EventTestEntity::getName, "prepare-xx")
+            .set(EventTestEntity::getAge, first.getId().equals(row.getId()) ? a : b)).block());
+
+        var modified = listener.lastModify;
+        assertFalse(modified.getSubmittedValues().containsKey("age"));
+        assertEquals(2, modified.getAfter().size());
+        for (int i = 0; i < 2; i++) {
+            var row = modified.getAfter().get(i);
+            boolean left = first.getId().equals(row.getId());
+            assertSame(left ? a : b, modified.getSubmittedValues(i).get("age"));
+            assertEquals(left ? Integer.valueOf(5) : Integer.valueOf(11), row.getAge());
+            assertEquals(row.getAge(), listener.lastBefore.getAfter().get(i).getAge());
+            var stored = reactiveRepository.findById(row.getId()).block();
+            assertEquals("prepare-0", stored.getName());
+            assertEquals(row.getAge(), stored.getAge());
+        }
+        assertArrayEquals(new Object[]{3, 2}, a.getParameters());
+        assertArrayEquals(new Object[]{100, 4}, b.getParameters());
+    }
+
+    @Test
     public void nativeAssignmentsAndPrepareChangesAreScopedToEachMatchedRow() {
         var left = EventTestEntity.of("left", 7);
         var right = EventTestEntity.of("right", 12);
