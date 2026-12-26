@@ -2,6 +2,8 @@ package org.hswebframework.web.crud.service;
 
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
+import org.hswebframework.ezorm.core.param.Term;
+import org.hswebframework.ezorm.rdb.mapping.DSLQuery;
 import org.hswebframework.utils.RandomUtil;
 import org.hswebframework.web.api.crud.entity.EntityFactoryHolder;
 import org.hswebframework.web.api.crud.entity.TreeSortSupportEntity;
@@ -15,9 +17,11 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.*;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -42,6 +46,20 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
 
     private final List<E> updateRoots = new ArrayList<>();
 
+    private final TreeNodeCustomizer<E> customizer;
+
+    public TreeSortServiceHelper() {
+        this(null);
+    }
+
+    protected TreeSortServiceHelper(TreeNodeCustomizer<E> customizer) {
+        this.customizer = customizer;
+    }
+
+    protected Mono<Void> prepareDescendants(Collection<PK> ids) {
+        return Mono.empty();
+    }
+
     protected abstract IDGenerator<PK> getIdGenerator();
 
     protected abstract void applyChildren(E parent, List<E> children);
@@ -52,6 +70,37 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
 
     protected abstract Flux<E> queryById(Collection<PK> idList);
 
+    /** 每个前缀与自身的分组条件组成分支，避免跨树复用作用域。无分组时折叠被上级覆盖的路径。 */
+    static <E extends TreeSupportEntity<?>, Q extends DSLQuery<Q>> Q descendants(
+        List<E> roots, Supplier<Q> create, BiFunction<E, Q, Q> scope) {
+        if (roots.size() == 1) {
+            E root = roots.get(0);
+            return scope.apply(root, create.get()).like$("path", root.getPath());
+        }
+        var paths = new TreeSet<String>();
+        var alternatives = new Term();
+        for (E root : roots) {
+            Q branch = scope.apply(root, create.get());
+            if (branch.getParam().getTerms().isEmpty()) {
+                paths.add(root.getPath());
+            } else {
+                // 先将整个作用域括起来，再追加路径条件。
+                branch.getParam().group();
+                Term scoped = new Term();
+                scoped.setTerms(branch.like$("path", root.getPath()).getParam().getTerms());
+                scoped.setType(Term.Type.or);
+                alternatives.addTerm(scoped);
+            }
+        }
+        String previous = null;
+        for (String path : paths) {
+            if (previous != null && path.startsWith(previous)) continue;
+            alternatives.or("path", "like", path + "%");
+            previous = path;
+        }
+        return create.get().accept(alternatives);
+    }
+
 
     public Flux<E> prepare(Flux<E> source) {
         return prepare(source, false);
@@ -61,15 +110,18 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
         Flux<E> cache = source
             .flatMapIterable(root -> {
                 // 展开和持久图补齐只修改工作副本，复用输入或重新订阅仍保留原稀疏意图。
-                Map<E, E> workingCopies = partialUpdate ? copyUpdateInput(root) : Collections.emptyMap();
-                if (partialUpdate) {
+                boolean isolate = partialUpdate || customizer != null;
+                Map<E, E> workingCopies = isolate ? copyInput(root) : Collections.emptyMap();
+                if (isolate) {
                     root = workingCopies.get(root);
                 }
-                Map<E, E> patches = partialUpdate ? copyUpdateInput(root) : Collections.emptyMap();
+                Map<E, E> patches = partialUpdate ? copyInput(root) : Collections.emptyMap();
                 List<E> expanded = TreeSupportEntity.expandTree2List(root, getIdGenerator());
-                if (partialUpdate) {
+                if (isolate) {
                     // 沿用新增节点的 ID 回填；其他生成字段不能成为下次调用的显式输入。
                     workingCopies.forEach((input, working) -> input.setId(working.getId()));
+                }
+                if (partialUpdate) {
                     updateRoots.add(root);
                     for (E node : expanded) {
                         E patch = patches.get(node);
@@ -107,6 +159,12 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
             .then(Mono.defer(this::checkParentId))
             .then(Mono.fromRunnable(this::checkCyclicDependency))
             .then(Mono.fromRunnable(this::refactorPath))
+            .then(Mono.defer(() -> {
+                if (readyToSave.size() == thisTime.size()) return Mono.empty();
+                Set<PK> ids = new LinkedHashSet<>(readyToSave.keySet());
+                ids.removeAll(thisTime.keySet());
+                return prepareDescendants(ids);
+            }))
             .thenMany(Flux.defer(() -> Flux.fromIterable(readyToSave.values())))
             .doOnNext(this::refactor)
             // sort 稳定保留同层输入顺序；分批前保证父节点位于子节点之前。
@@ -115,7 +173,12 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
     }
 
     @SuppressWarnings("unchecked")
-    private Map<E, E> copyUpdateInput(E root) {
+    private E newEntity(E source) {
+        Class<E> type = (Class<E>) source.getClass();
+        return EntityFactoryHolder.newInstance(type, () -> BeanUtils.instantiateClass(type));
+    }
+
+    private Map<E, E> copyInput(E root) {
         Map<E, E> copies = new IdentityHashMap<>();
         Queue<E> queue = new ArrayDeque<>();
         queue.add(root);
@@ -123,10 +186,7 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
             if (copies.containsKey(node)) {
                 continue;
             }
-            Class<E> nodeType = (Class<E>) node.getClass();
-            E copy = EntityFactoryHolder.newInstance(
-                nodeType,
-                () -> BeanUtils.instantiateClass(nodeType));
+            E copy = newEntity(node);
             FastBeanCopier.copy(node, copy);
             copies.put(node, copy);
             if (CollectionUtils.isNotEmpty(node.getChildren())) {
@@ -172,6 +232,9 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
                     }
                 }
 
+                if (customizer != null) {
+                    oldData.putAll(includeChildren);
+                }
                 if (partialUpdate) {
                     completeUpdateInput();
                 } else {
@@ -216,9 +279,30 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
         }
     }
 
-    /** 显式输入保留稀疏业务列；遗漏后代没有对应输入。 */
+    record WriteBatch<T>(boolean update, List<T> nodes) {}
+
+    // 保存时仅显式输入可 upsert。按 ID 修改时，只有新增子节点需要经过业务 save。
+    Flux<WriteBatch<E>> writeBatches(Flux<E> prepared, int size, boolean partialUpdate) {
+        // 普通树 save 既有的整行 Save 事件（含隐式下级）不可改成 Modify。
+        // 局部修改已有节点统一使用批量 UPDATE，与是否存在派生字段回调无关。
+        Predicate<E> update = partialUpdate
+            ? node -> !thisTime.containsKey(node.getId()) || !isNewNode(node)
+            : node -> customizer != null && !thisTime.containsKey(node.getId());
+        return prepared.windowUntilChanged(update::test)
+            .concatMap(window -> window.buffer(size), 1)
+            .map(nodes -> new WriteBatch<>(update.test(nodes.get(0)), nodes));
+    }
+
+    List<E> patches(List<E> nodes) {
+        return nodes.stream().map(this::getUpdateData).collect(Collectors.toList());
+    }
+
     protected E getUpdateData(E node) {
         E patch = updateData.get(node.getId());
+        if (patch == null && !thisTime.containsKey(node.getId())) {
+            patch = newEntity(node);
+            patch.setId(node.getId());
+        }
         if (patch != null) {
             // 入口可能传入调用方稀疏对象，树字段统一取当前已准备的工作节点。
             node = allData.get(node.getId());
@@ -302,13 +386,22 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
             .filter(e -> !ObjectUtils.isEmpty(e) && !allData.containsKey(e))
             .collect(Collectors.toSet());
 
-        if (readyToCheck.isEmpty()) {
+        // 一次读取当前上级和移动前的上级。历史上级仅供回调参考，不作为新关系校验。
+        Set<PK> lookup = new LinkedHashSet<>(readyToCheck);
+        if (customizer != null) {
+            thisTime.keySet().stream().map(oldData::get).filter(Objects::nonNull)
+                .filter(node -> !isRootNode(node)).map(TreeSupportEntity::getParentId)
+                .filter(id -> !allData.containsKey(id)).forEach(lookup::add);
+        }
+        if (lookup.isEmpty()) {
             return Mono.empty();
         }
-        return queryById(readyToCheck)
+        return queryById(lookup)
             .doOnNext(e -> {
-                allData.put(e.getId(), e);
-                readyToCheck.remove(e.getId());
+                if (readyToCheck.remove(e.getId())) {
+                    allData.put(e.getId(), e);
+                }
+                if (customizer != null) oldData.put(e.getId(), e);
             })
             .then(Mono.fromRunnable(() -> {
                 if (!readyToCheck.isEmpty()) {
@@ -338,13 +431,46 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
                 queue.add(node);
             }
         }
+        Set<PK> changed = new HashSet<>();
         for (E node = queue.poll(); node != null; node = queue.poll()) {
             E data = thisTime.get(node.getId());
             if (data != null) {
                 refactorPath(data, childGetter);
             }
+            if (customizer != null && (data != null || changed.contains(node.getParentId()))) {
+                if (customize(node)) {
+                    changed.add(node.getId());
+                }
+            }
             queue.addAll(childGetter.apply(node.getId()));
         }
+    }
+
+    // 隐式下级最初和旧快照共用同一对象。仅在其即将发生变化时分离旧值。
+    private void retainPrevious(E node) {
+        if (customizer != null && oldData.get(node.getId()) == node) {
+            E copy = newEntity(node);
+            FastBeanCopier.copy(node, copy);
+            oldData.put(node.getId(), copy);
+        }
+    }
+
+    private boolean customize(E node) {
+        PK id = node.getId();
+        retainPrevious(node);
+        E previous = oldData.get(id);
+        E parent = isRootNode(node) ? null : allData.get(node.getParentId());
+        E oldParent = previous == null || isRootNode(previous) ? null : oldData.get(previous.getParentId());
+        E input = updateData.getOrDefault(id, thisTime.get(id));
+        E changes = input == null ? newEntity(node) : input;
+        boolean changed = customizer.customize(
+            new TreeNodeCustomizer.Context<>(node, previous, parent, oldParent, input, changes));
+        if (changed && input == null) {
+            changes.setId(id);
+            updateData.put(id, changes);
+            readyToSave.put(id, node);
+        }
+        return changed;
     }
 
     private void refactorPath(E data, Function<PK, Collection<E>> childGetter) {
@@ -427,6 +553,7 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
             return;
         }
         for (E child : children) {
+            retainPrevious(child);
             if (ObjectUtils.isEmpty(path)) {
                 child.setPath(RandomUtil.randomChar(4));
             } else {

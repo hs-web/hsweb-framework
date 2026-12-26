@@ -2,6 +2,7 @@ package org.hswebframework.web.crud.events;
 
 import org.hswebframework.ezorm.core.GlobalConfig;
 import org.hswebframework.ezorm.core.ObjectPropertyOperator;
+import org.hswebframework.ezorm.rdb.events.ContextKey;
 import org.hswebframework.ezorm.rdb.events.EventContext;
 import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
@@ -9,6 +10,7 @@ import org.hswebframework.ezorm.rdb.mapping.SyncRepository;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingContextKeys;
 import org.hswebframework.ezorm.rdb.mapping.events.MappingEventTypes;
 import org.hswebframework.ezorm.rdb.metadata.RDBColumnMetadata;
+import org.hswebframework.ezorm.rdb.metadata.RDBTableMetadata;
 import org.hswebframework.ezorm.rdb.operator.builder.fragments.NativeSql;
 import org.hswebframework.ezorm.rdb.operator.dml.update.UpdateAssignments;
 import org.hswebframework.ezorm.rdb.supports.h2.H2SchemaMetadata;
@@ -26,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.doReturn;
@@ -47,6 +50,20 @@ public class EntitySubmittedValuesTest {
             mapping.addMapping(column.getName(), property);
         }
         return mapping;
+    }
+
+    @Test
+    public void onlyEnabledModifyListenersRequestBatchSnapshots() {
+        var config = new DefaultEntityEventListenerConfigure();
+        var listeners = new CompositeEventListener();
+        listeners.addListener((type, context) -> {});
+        assertFalse(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
+        listeners.addListener(new EntityEventListener(event -> {}, config));
+        assertFalse(listeners.requiresBatchUpdateSnapshot(String.class));
+        config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
+        assertTrue(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
+        config.disable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.values());
+        assertFalse(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
     }
 
     @Test
@@ -242,6 +259,37 @@ public class EntitySubmittedValuesTest {
     }
 
     @Test
+    public void prepareRestoresOnlyProjectedCellsIncludingSqlNull() {
+        var config = new DefaultEntityEventListenerConfigure();
+        config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
+        var listener = new EntityEventListener(event -> {}, config);
+        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker());
+        var first = EventTestEntity.of("first", 7);
+        var middle = EventTestEntity.of("middle", 8);
+        var last = EventTestEntity.of("last", 9);
+        List<Object> before = List.of(first, middle, last);
+        var rows = List.of(new LinkedHashMap<String, Object>(), new LinkedHashMap<String, Object>(),
+                           new LinkedHashMap<String, Object>());
+        rows.get(0).put("c_age", 11);
+        rows.get(1).put("c_age", NativeSql.of("null"));
+        rows.get(2).put("c_age", NativeSql.of("unknown_function(age)"));
+        var batch = ContextKey.<Function<Object, Map<String, Object>>>of(MappingContextKeys.BATCH_UPDATE_VALUES);
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, new LinkedHashMap<>())
+            .set(batch, old -> rows.get(before.indexOf(old)));
+        var after = listener.createAfterData(before, context);
+        after.forEach(item -> ((EventTestEntity) item).setAge(42));
+        listener.prepareUpdateInstance(before, after, context);
+        assertEquals(Integer.valueOf(42), ((EventTestEntity) after.get(0)).getAge());
+        assertEquals(42, rows.get(0).get("c_age"));
+        assertNull(((EventTestEntity) after.get(1)).getAge());
+        assertEquals(Integer.valueOf(9), ((EventTestEntity) after.get(2)).getAge());
+        assertTrue(rows.get(1).get("c_age") instanceof NativeSql);
+        assertTrue(rows.get(2).get("c_age") instanceof NativeSql);
+    }
+
+    @Test
     public void prepareReplacesPhysicalAssignmentWithoutAddingAnAlias() {
         var columns = new LinkedHashMap<String, Object>();
         columns.put("c_name", "input");
@@ -290,6 +338,51 @@ public class EntitySubmittedValuesTest {
         assertEquals("new", second.getName());
         assertTrue(columns.isEmpty());
         assertEquals(Integer.valueOf(7), ((EventTestEntity) before.get(0)).getAge());
+    }
+
+    @Test
+    public void verifiesChangedRowCountsAgainstTheOriginalKeysBeforePublishing() {
+        var config = new DefaultEntityEventListenerConfigure();
+        config.enable(EventTestEntity.class);
+        var published = new ArrayList<Object>();
+        var listener = new EntityEventListener(published::add, config);
+        var mapping = eventMapping();
+        var key = new RDBColumnMetadata();
+        key.setName("pk");
+        key.setAlias("id");
+        key.setPrimaryKey(true);
+        ((RDBTableMetadata) mapping.getTable()).addColumn(key);
+        mapping.addMapping("pk", "id");
+        var a = EventTestEntity.of("same", 1);
+        a.setId("a");
+        var old = EventTestEntity.of("old", 2);
+        old.setId("b");
+        var b = EventTestEntity.of("new", 2);
+        b.setId("b");
+        var repo = mock(SyncRepository.class);
+        var context = EventContext.create()
+            .set(MappingContextKeys.repository, repo)
+            .set(MappingContextKeys.columnMapping, mapping)
+            .set(ContextKey.<Function<Object, Map<String, Object>>>of(MappingContextKeys.BATCH_UPDATE_VALUES),
+                 ignored -> Map.of())
+            .set(EntityEventListener.readyToUpdateBeforeContextKey, List.of(a, old))
+            .set(EntityEventListener.readyToUpdateAfterContextKey, List.of(a, b))
+            .set(MappingContextKeys.result(1));
+        doReturn(List.of(b, a)).when(repo).findById(List.of("a", "b"));
+        listener.onEvent(MappingEventTypes.update_after, context);
+        assertEquals(1, published.size());
+        context.set(MappingContextKeys.result(0))
+            .set(EntityEventListener.readyToUpdateBeforeContextKey, List.of(a, b));
+        listener.onEvent(MappingEventTypes.update_after, context);
+        assertEquals(2, published.size());
+        context.set(EntityEventListener.readyToUpdateBeforeContextKey, List.of(a, old));
+        doReturn(List.of(a, old)).when(repo).findById(List.of("a", "b"));
+        assertThrows(java.util.ConcurrentModificationException.class,
+            () -> listener.onEvent(MappingEventTypes.update_after, context));
+        doReturn(List.of(b)).when(repo).findById(List.of("a", "b"));
+        assertThrows(java.util.ConcurrentModificationException.class,
+            () -> listener.onEvent(MappingEventTypes.update_after, context));
+        assertEquals(2, published.size());
     }
 
     @Test

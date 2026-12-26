@@ -1,9 +1,7 @@
 package org.hswebframework.web.crud.events;
 
 import lombok.Getter;
-import org.hswebframework.web.event.DefaultAsyncEvent;
 
-import java.io.Serializable;
 import java.util.List;
 import java.util.Map;
 import java.util.Collections;
@@ -16,7 +14,7 @@ import java.util.LinkedHashMap;
  * @param <E>
  */
 @Getter
-public class EntityModifyEvent<E> extends DefaultAsyncEvent implements Serializable{
+public class EntityModifyEvent<E> extends AbstractEntityModifyEvent<E> {
 
     private static final long serialVersionUID = -7158901204884303777L;
 
@@ -34,6 +32,12 @@ public class EntityModifyEvent<E> extends DefaultAsyncEvent implements Serializa
 
     /** @since 5.0.3 */
     public EntityModifyEvent(List<E> before, List<E> after, Class<E> entityType, Map<String, Object> submittedValues) {
+        this(before, after, entityType, submittedValues, null);
+    }
+
+    EntityModifyEvent(List<E> before, List<E> after, Class<E> entityType,
+                      Map<String, Object> submittedValues, List<Map<String, Object>> submittedRows) {
+        super(submittedRows);
         this.before = before;
         this.after = after;
         this.entityType = entityType;
