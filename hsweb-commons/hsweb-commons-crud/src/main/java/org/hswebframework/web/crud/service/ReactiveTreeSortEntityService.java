@@ -91,7 +91,9 @@ public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K
      */
     @Transactional(transactionManager = TransactionManagers.reactiveTransactionManager)
     default Flux<E> queryIncludeChildren(Collection<K> idList) {
-        return queryIncludeChildren(findById(idList));
+        return queryIncludeChildren(Flux.fromIterable(idList).buffer(getBufferSize())
+            .concatMap(ids -> findById(ids).collectList(), 1)
+            .flatMapIterable(Function.identity()));
     }
 
     /**
@@ -103,12 +105,17 @@ public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K
      */
     @Transactional(transactionManager = TransactionManagers.reactiveTransactionManager)
     default Flux<E> queryIncludeChildren(Flux<E> entities) {
-        return entities
-            .concatMap(e -> !StringUtils.hasText(e.getPath())
-                ? Mono.just(e)
-                : applyTreeScope(e, createQuery())
-                    .like$("path", e.getPath())
-                    .fetch(), Integer.MAX_VALUE)
+        return entities.buffer(getBufferSize())
+            .concatMap(batch -> {
+                var roots = new ArrayList<E>();
+                var unassigned = new ArrayList<E>();
+                for (E node : batch) {
+                    (StringUtils.hasText(node.getPath()) ? roots : unassigned).add(node);
+                }
+                Flux<E> children = roots.isEmpty() ? Flux.empty()
+                    : TreeSortServiceHelper.descendants(roots, this::createQuery, this::applyTreeScope).fetch();
+                return Flux.concat(Flux.fromIterable(unassigned), children);
+            }, 1)
             .distinct(TreeSupportEntity::getId);
     }
 
@@ -227,11 +234,10 @@ public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K
         Mono<SaveResult> operation = Mono.defer(() -> {
             // 每次订阅独立准备树快照；helper 不在服务单例或重复订阅之间共享。
             ReactiveTreeSortServiceHelper<E, K> helper = new ReactiveTreeSortServiceHelper<>(this);
-            return helper.writeBatches(helper.prepare(Flux.from(entityPublisher)), getBufferSize())
-                .concatMap(group -> helper.isImplicit(group.get(0))
-                    ? getRepository().updateBatchById(helper.implicitPatches(group))
-                        .map(count -> SaveResult.of(0, count))
-                    : getRepository().save(group))
+            return helper.writeBatches(helper.prepare(Flux.from(entityPublisher)), getBufferSize(), false)
+                .concatMap(group -> group.update()
+                    ? getRepository().updateById(helper.patches(group.nodes())).map(count -> SaveResult.of(0, count))
+                    : getRepository().save(group.nodes()), 1)
                 .reduce(SaveResult::merge);
         });
         return TransactionUtils.tryRunInTransaction(operation, new DefaultTransactionDefinition());
@@ -286,33 +292,29 @@ public interface ReactiveTreeSortEntityService<E extends TreeSortSupportEntity<K
                         }
                         Flux<E> children = Flux.fromIterable(nodes)
                             .filter(node -> !Objects.equals(id, node.getId()));
-                        return helper.writeBatches(children, getBufferSize())
-                            .concatMap(group -> helper.isImplicit(group.get(0))
-                                ? getRepository().updateBatchById(helper.implicitPatches(group))
-                                : Flux.fromIterable(group).concatMap(node -> updateTreeChild(helper, node)))
+                        return helper.writeBatches(children, getBufferSize(), true)
+                            .concatMap(group -> group.update()
+                                ? getRepository().updateById(helper.patches(group.nodes()))
+                                : saveTreeChildren(helper, group.nodes()), 1)
                             .reduce(updated, Math::addExact);
                     }));
         })).defaultIfEmpty(0);
         return TransactionUtils.tryRunInTransaction(operation, new DefaultTransactionDefinition());
     }
 
-    private Mono<Integer> updateTreeChild(ReactiveTreeSortServiceHelper<E, K> helper, E node) {
-        E patch = helper.getUpdateData(node);
-        if (patch != null) {
-            if (helper.isNewNode(node)) {
-                // 保留业务 save 扩展，再按实际持久路径维护尚未写入的后代。
-                return save(patch).flatMap(result -> getRepository().findById(patch.getId())
-                    .doOnNext(helper::updateSavedNodePath)
-                    .thenReturn(result.getTotal()));
-            }
-            // 不把完整快照回写，避免覆盖其他事务修改的独立业务字段。
-            return getRepository().updateById(node.getId(), patch);
-        }
-        return getRepository().createUpdate()
-            .set("path", node.getPath())
-            .set("level", node.getLevel())
-            .where("id", node.getId())
-            .execute();
+    private Mono<Integer> saveTreeChildren(ReactiveTreeSortServiceHelper<E, K> helper, List<E> nodes) {
+        // 新增节点的业务 save 可重新分配路径，逐层回读后再准备下一层。
+        return Flux.fromIterable(nodes)
+            .bufferUntilChanged(TreeSupportEntity::getLevel)
+            .concatMap(level -> {
+                List<E> patches = helper.patches(level);
+                List<K> ids = patches.stream().map(TreeSupportEntity::getId).toList();
+                return save(patches)
+                    .flatMap(result -> getRepository().findById(ids)
+                        .doOnNext(helper::updateSavedNodePath)
+                        .then(Mono.just(result.getTotal())));
+            }, 1)
+            .reduce(0, Math::addExact);
     }
 
     @Override

@@ -443,7 +443,8 @@ public class EntityEventListener implements EventListener, Ordered {
                     .get(MappingContextKeys.columnMapping)
                     .orElseThrow(UnsupportedOperationException::new);
             Class entityType = (Class) mapping.getEntityType();
-            if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)) {
+            if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)
+                && shouldPublishUpdate(context, context.get(MappingContextKeys.result).orElse(null))) {
                 block(sendUpdateEvent(before, after, entityType,
                     (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context), context.get(submittedRows).orElse(null))));
             }
@@ -505,8 +506,10 @@ public class EntityEventListener implements EventListener, Ordered {
                     (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))));
             }
             if (after) {
-                holder.after(result -> doAsyncEvent(() -> sendPreparedUpdate(context, entityType,
-                    (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))));
+                holder.after(result -> doAsyncEvent(() -> shouldPublishUpdate(context, result)
+                    ? sendPreparedUpdate(context, entityType,
+                        (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))
+                    : Mono.empty()));
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
@@ -542,6 +545,18 @@ public class EntityEventListener implements EventListener, Ordered {
 
             }
         }
+    }
+
+    // 计数无法反推丢失的是哪一行。并发写入使快照失效时，禁止发布部分失真的修改事件。
+    private boolean shouldPublishUpdate(EventContext context, Object result) {
+        if (context.get(batchValues).isEmpty() || !(result instanceof Integer count)) return true;
+        if (count == 0) return false;
+        int expected = context.get(readyToUpdateBeforeContextKey).map(List::size).orElse(0);
+        if (count != expected) {
+            throw new java.util.ConcurrentModificationException(
+                "Batch update expected " + expected + " rows but affected " + count);
+        }
+        return true;
     }
 
     private Mono<Void> sendPreparedUpdate(EventContext context, Class<Object> entityType,

@@ -8,12 +8,14 @@ import org.hswebframework.web.api.crud.entity.TreeSupportEntity;
 import org.hswebframework.web.id.IDGenerator;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.ObjectUtils;
+import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -53,26 +55,28 @@ public interface TreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
 
     @Transactional(transactionManager = TransactionManagers.jdbcTransactionManager)
     default List<E> queryIncludeChildren(Collection<K> idList) {
-        return findById(idList)
-            .stream()
-            .flatMap(e -> createQuery()
-                .where()
-                .like$("path", e.getPath())
-                .fetch()
-                .stream())
-            .collect(Collectors.toList());
+        return descendants(findById(idList));
     }
 
     @Transactional(transactionManager = TransactionManagers.jdbcTransactionManager)
     default List<E> queryIncludeChildren(QueryParamEntity queryParam) {
-        return query(queryParam)
-            .stream()
-            .flatMap(e -> createQuery()
-                .where()
-                .like$("path", e.getPath())
-                .fetch()
-                .stream())
-            .collect(Collectors.toList());
+        return descendants(query(queryParam));
+    }
+
+    private List<E> descendants(List<E> seeds) {
+        var result = new LinkedHashMap<K, E>();
+        var roots = new ArrayList<E>();
+        for (E seed : seeds) {
+            if (StringUtils.hasText(seed.getPath())) roots.add(seed);
+            else result.put(seed.getId(), seed);
+        }
+        int size = getBufferSize();
+        for (int i = 0; i < roots.size(); i += size) {
+            var batch = roots.subList(i, Math.min(i + size, roots.size()));
+            TreeSortServiceHelper.descendants(batch, this::createQuery, (node, query) -> query)
+                .fetch().forEach(row -> result.putIfAbsent(row.getId(), row));
+        }
+        return new ArrayList<>(result.values());
     }
 
     @Override
@@ -113,10 +117,10 @@ public interface TreeSortEntityService<E extends TreeSortSupportEntity<K>, K>
     @Transactional(rollbackFor = Throwable.class, transactionManager = TransactionManagers.jdbcTransactionManager)
     default SaveResult save(List<E> entities) {
         SyncTreeSortServiceHelper<E, K> helper = new SyncTreeSortServiceHelper<>(this);
-        return helper.writeBatches(helper.prepare(Flux.fromIterable(entities)), getBufferSize())
-            .map(group -> helper.isImplicit(group.get(0))
-                ? SaveResult.of(0, getRepository().updateBatchById(helper.implicitPatches(group)))
-                : getRepository().save(group))
+        return helper.writeBatches(helper.prepare(Flux.fromIterable(entities)), getBufferSize(), false)
+            .map(group -> group.update()
+                ? SaveResult.of(0, getRepository().updateById(helper.patches(group.nodes())))
+                : getRepository().save(group.nodes()))
             .reduce(SaveResult::merge)
             .blockOptional()
             .orElse(SaveResult.of(0,0));

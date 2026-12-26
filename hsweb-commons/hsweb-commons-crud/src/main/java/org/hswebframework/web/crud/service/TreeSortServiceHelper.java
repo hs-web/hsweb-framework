@@ -2,6 +2,8 @@ package org.hswebframework.web.crud.service;
 
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
+import org.hswebframework.ezorm.core.param.Term;
+import org.hswebframework.ezorm.rdb.mapping.DSLQuery;
 import org.hswebframework.utils.RandomUtil;
 import org.hswebframework.web.api.crud.entity.EntityFactoryHolder;
 import org.hswebframework.web.api.crud.entity.TreeSortSupportEntity;
@@ -15,9 +17,11 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.*;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -65,6 +69,37 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
     protected abstract Flux<E> queryIncludeChildren(Collection<PK> idList);
 
     protected abstract Flux<E> queryById(Collection<PK> idList);
+
+    /** 每个前缀与自身的分组条件组成分支，避免跨树复用作用域。无分组时折叠被上级覆盖的路径。 */
+    static <E extends TreeSupportEntity<?>, Q extends DSLQuery<Q>> Q descendants(
+        List<E> roots, Supplier<Q> create, BiFunction<E, Q, Q> scope) {
+        if (roots.size() == 1) {
+            E root = roots.get(0);
+            return scope.apply(root, create.get()).like$("path", root.getPath());
+        }
+        var paths = new TreeSet<String>();
+        var alternatives = new Term();
+        for (E root : roots) {
+            Q branch = scope.apply(root, create.get());
+            if (branch.getParam().getTerms().isEmpty()) {
+                paths.add(root.getPath());
+            } else {
+                // 先将整个作用域括起来，再追加路径条件。
+                branch.getParam().group();
+                Term scoped = new Term();
+                scoped.setTerms(branch.like$("path", root.getPath()).getParam().getTerms());
+                scoped.setType(Term.Type.or);
+                alternatives.addTerm(scoped);
+            }
+        }
+        String previous = null;
+        for (String path : paths) {
+            if (previous != null && path.startsWith(previous)) continue;
+            alternatives.or("path", "like", path + "%");
+            previous = path;
+        }
+        return create.get().accept(alternatives);
+    }
 
 
     public Flux<E> prepare(Flux<E> source) {
@@ -125,7 +160,7 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
             .then(Mono.fromRunnable(this::checkCyclicDependency))
             .then(Mono.fromRunnable(this::refactorPath))
             .then(Mono.defer(() -> {
-                if (customizer == null || readyToSave.size() == thisTime.size()) return Mono.empty();
+                if (readyToSave.size() == thisTime.size()) return Mono.empty();
                 Set<PK> ids = new LinkedHashSet<>(readyToSave.keySet());
                 ids.removeAll(thisTime.keySet());
                 return prepareDescendants(ids);
@@ -244,29 +279,27 @@ public abstract class TreeSortServiceHelper<E extends TreeSortSupportEntity<PK>,
         }
     }
 
-    /** 仅启用扩展时以稀疏 UPDATE 写入隐式下级，避免保存整行旧快照。 */
-    boolean isImplicit(E node) {
-        return customizer != null && !thisTime.containsKey(node.getId());
+    record WriteBatch<T>(boolean update, List<T> nodes) {}
+
+    // 保存时仅显式输入可 upsert。按 ID 修改时，只有新增子节点需要经过业务 save。
+    Flux<WriteBatch<E>> writeBatches(Flux<E> prepared, int size, boolean partialUpdate) {
+        // 普通树 save 既有的整行 Save 事件（含隐式下级）不可改成 Modify。
+        // 局部修改已有节点统一使用批量 UPDATE，与是否存在派生字段回调无关。
+        Predicate<E> update = partialUpdate
+            ? node -> !thisTime.containsKey(node.getId()) || !isNewNode(node)
+            : node -> customizer != null && !thisTime.containsKey(node.getId());
+        return prepared.windowUntilChanged(update::test)
+            .concatMap(window -> window.buffer(size), 1)
+            .map(nodes -> new WriteBatch<>(update.test(nodes.get(0)), nodes));
     }
 
-    // 先分隔显式输入和联动下级，再独立切批，避免根节点挤占首批下级的名额。
-    Flux<List<E>> writeBatches(Flux<E> prepared, int size) {
-        if (customizer == null) return prepared.buffer(size);
-        return prepared.windowUntilChanged(this::isImplicit)
-            .concatMap(window -> window.buffer(size), 1);
-    }
-
-    Map<PK, E> implicitPatches(List<E> nodes) {
-        Map<PK, E> patches = new LinkedHashMap<>();
-        for (E node : nodes) {
-            patches.put(node.getId(), getUpdateData(node));
-        }
-        return patches;
+    List<E> patches(List<E> nodes) {
+        return nodes.stream().map(this::getUpdateData).collect(Collectors.toList());
     }
 
     protected E getUpdateData(E node) {
         E patch = updateData.get(node.getId());
-        if (patch == null && isImplicit(node)) {
+        if (patch == null && !thisTime.containsKey(node.getId())) {
             patch = newEntity(node);
             patch.setId(node.getId());
         }
