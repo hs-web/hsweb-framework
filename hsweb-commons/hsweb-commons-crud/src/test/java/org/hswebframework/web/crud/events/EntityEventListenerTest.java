@@ -182,6 +182,50 @@ public class EntityEventListenerTest {
     }
 
     @Test
+    public void nativeAssignmentsAndPrepareChangesAreScopedToEachMatchedRow() {
+        var left = EventTestEntity.of("left", 7);
+        var right = EventTestEntity.of("right", 12);
+        var empty = EventTestEntity.of("empty", null);
+        reactiveRepository.insert(Flux.just(left, right, empty)).block();
+        var addition = NativeSql.of("age + ?", 3);
+        var fallback = NativeSql.of("coalesce(age, ?) + ?", 5, 4);
+        assertEquals(Integer.valueOf(3), reactiveRepository.updateById(Flux.just(right, empty, left), (row, set) -> {
+            // Prepare 将普通 age 清空。相同列的直接和条件表达式仍由数据库执行。
+            set.set(EventTestEntity::getName, "prepare-xx");
+            if (left.getId().equals(row.getId())) set.set(EventTestEntity::getAge, addition);
+            if (empty.getId().equals(row.getId())) set.setIfNull(EventTestEntity::getAge, fallback);
+        }).block());
+
+        assertEquals(3, listener.beforeModify.get());
+        assertEquals(3, listener.modified.get());
+        var modified = listener.lastModify;
+        for (int i = 0; i < 3; i++) {
+            var row = modified.getAfter().get(i);
+            var submitted = modified.getSubmittedValues(i);
+            var stored = reactiveRepository.findById(row.getId()).block();
+            assertEquals(modified.getBefore().get(i).getId(), row.getId());
+            assertEquals("prepare-0", stored.getName());
+            assertEquals(row.getAge(), stored.getAge());
+            assertEquals(row.getAge(), listener.lastBefore.getAfter().get(i).getAge());
+            if (left.getId().equals(row.getId())) {
+                assertSame(addition, submitted.get("age"));
+                assertEquals(Integer.valueOf(10), row.getAge());
+            } else if (empty.getId().equals(row.getId())) {
+                assertEquals(new UpdateAssignments.IfNull(fallback), submitted.get("age"));
+                assertEquals(Integer.valueOf(9), row.getAge());
+            } else {
+                assertEquals(12, submitted.get("age"));
+                assertNull(row.getAge());
+            }
+        }
+        // 单行 DSL 对相同操作数使用相同求值规则。
+        reactiveRepository.createUpdate().setIfNull(EventTestEntity::getAge, fallback)
+            .where("id", right.getId()).execute().block();
+        assertEquals(Integer.valueOf(9), listener.lastModifiedAge);
+        assertEquals(listener.lastModifiedAge, reactiveRepository.findById(right.getId()).block().getAge());
+    }
+
+    @Test
     public void sameExplicitNullIsSharedAndNullArithmeticKeepsNull() {
         var left = EventTestEntity.of("left", null);
         var right = EventTestEntity.of("right", 4);

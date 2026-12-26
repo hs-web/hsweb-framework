@@ -2,6 +2,7 @@ package org.hswebframework.web.crud.events;
 
 import org.hswebframework.ezorm.core.GlobalConfig;
 import org.hswebframework.ezorm.core.ObjectPropertyOperator;
+import org.hswebframework.ezorm.rdb.events.ContextKey;
 import org.hswebframework.ezorm.rdb.events.EventContext;
 import org.hswebframework.ezorm.rdb.mapping.DefaultEntityColumnMapping;
 import org.hswebframework.ezorm.rdb.mapping.EntityColumnMapping;
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.doReturn;
@@ -239,6 +241,37 @@ public class EntitySubmittedValuesTest {
         assertEquals(Integer.valueOf(9), ((EventTestEntity) after.get(0)).getAge());
         assertEquals(Integer.valueOf(12), ((EventTestEntity) after.get(1)).getAge());
         assertEquals(2, calls.get());
+    }
+
+    @Test
+    public void prepareRestoresOnlyProjectedCellsIncludingSqlNull() {
+        var config = new DefaultEntityEventListenerConfigure();
+        config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
+        var listener = new EntityEventListener(event -> {}, config);
+        listener.setExpressionInvoker(new JSqlParserSqlExpressionInvoker());
+        var first = EventTestEntity.of("first", 7);
+        var middle = EventTestEntity.of("middle", 8);
+        var last = EventTestEntity.of("last", 9);
+        List<Object> before = List.of(first, middle, last);
+        var rows = List.of(new LinkedHashMap<String, Object>(), new LinkedHashMap<String, Object>(),
+                           new LinkedHashMap<String, Object>());
+        rows.get(0).put("c_age", 11);
+        rows.get(1).put("c_age", NativeSql.of("null"));
+        rows.get(2).put("c_age", NativeSql.of("unknown_function(age)"));
+        var batch = ContextKey.<Function<Object, Map<String, Object>>>of(MappingContextKeys.BATCH_UPDATE_VALUES);
+        var context = EventContext.create()
+            .set(MappingContextKeys.columnMapping, eventMapping())
+            .set(MappingContextKeys.updateColumnInstance, new LinkedHashMap<>())
+            .set(batch, old -> rows.get(before.indexOf(old)));
+        var after = listener.createAfterData(before, context);
+        after.forEach(item -> ((EventTestEntity) item).setAge(42));
+        listener.prepareUpdateInstance(before, after, context);
+        assertEquals(Integer.valueOf(42), ((EventTestEntity) after.get(0)).getAge());
+        assertEquals(42, rows.get(0).get("c_age"));
+        assertNull(((EventTestEntity) after.get(1)).getAge());
+        assertEquals(Integer.valueOf(9), ((EventTestEntity) after.get(2)).getAge());
+        assertTrue(rows.get(1).get("c_age") instanceof NativeSql);
+        assertTrue(rows.get(2).get("c_age") instanceof NativeSql);
     }
 
     @Test

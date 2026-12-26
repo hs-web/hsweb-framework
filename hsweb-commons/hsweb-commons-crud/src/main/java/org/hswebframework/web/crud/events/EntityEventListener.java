@@ -51,7 +51,9 @@ public class EntityEventListener implements EventListener, Ordered {
     private static final ContextKey<Function<Object, Map<String, Object>>> batchValues =
         ContextKey.of(MappingContextKeys.BATCH_UPDATE_VALUES);
     private static final ContextKey<List<Map<String, Object>>> submittedRows = ContextKey.of("entitySubmittedRows");
-    private static final ContextKey<Map<String, Object[]>> nativeValues = ContextKey.of("entityNativeValues");
+    private static final ContextKey<Map<String, Object[]>> projectedValues = ContextKey.of("entityProjectedValues");
+    // 同一列可能只有部分行是表达式，不能把普通赋值与表达式求出的 SQL NULL 混为一谈。
+    private static final Object NOT_PROJECTED = new Object();
     private static final ContextKey<Map<String, Object>> submittedValuesContextKey = ContextKey.of("entitySubmittedValues");
 
     private final ApplicationEventPublisher eventPublisher;
@@ -207,13 +209,20 @@ public class EntityEventListener implements EventListener, Ordered {
         var batch = context.get(batchValues).orElse(null);
         List<Map<String, Object>> submitted = batch == null ? null : new ArrayList<>(olds.size());
 
-        Map<String, Object[]> projected = null;
+        var rules = context.get(updateExpressions).orElse(Collections.emptyMap());
+        boolean prepare = isEnabled(mapping.getEntityType(), EntityEventType.modify, EntityEventPhase.prepare);
+        Map<String, Object[]> projected = new HashMap<>();
         for (Object old : olds) {
             Map<String, Object> columns = batch == null ? common : batch.apply(old);
             if (submitted != null) {
                 Map<String, Object> snapshot = new LinkedHashMap<>();
                 columns.forEach((key, value) -> snapshot.put(key, snapshotSubmittedValue(value)));
                 submitted.add(Collections.unmodifiableMap(snapshot));
+            }
+            // 普通更新的原子列与排除列由上下文提供。逐行更新的表达式直接保留在对应行中。
+            if (!rules.isEmpty()) {
+                columns = new LinkedHashMap<>(columns);
+                columns.putAll(rules);
             }
             BiFunction<NativeSql, String, Object> evaluate = null;
             Object data = FastBeanCopier.copy(old, mapping.newInstance());
@@ -224,36 +233,34 @@ public class EntityEventListener implements EventListener, Ordered {
                     continue;
                 }
 
+                String property = column.getAlias();
                 Object value = entry.getValue();
-                if (batch != null) {
-                    if (value == null) continue;
-                    UpdateAssignments.checkBatchValue(value);
-                    if (value instanceof UpdateAssignments.Expression) continue;
+                if (batch != null && value == null) continue;
+                UnaryOperator<Object> compute = rules.get(entry.getKey());
+                if (value instanceof UpdateAssignments.Expression expression) compute = expression;
+                if (compute != null) {
+                    value = compute.apply(PropertyUtils.getProperty(old, property, mapping).orElse(null));
                 }
-                //set null
-                if (value instanceof NullValue) {
-                    value = null;
-                }
-                //原生sql
+                // setIfNull 仅在旧值为空时返回其操作数，原生操作数与直接 set 共用行求值器。
+                boolean readOnly = compute != null || value instanceof NativeSql;
                 if (value instanceof NativeSql sql) {
                     if (evaluate == null && expressionInvoker != null) {
                         evaluate = expressionInvoker.bind(mapping, old, () -> createFullMapping(old, mapping));
                     }
                     value = evaluate == null
-                        ? PropertyUtils.getProperty(old, column.getAlias(), mapping).orElse(null)
-                        : evaluate.apply(sql, column.getAlias());
-                    // 只保存 prepare 需要恢复的列，避免重复调用自定义求值器。
-                    if (newValues.isEmpty() && projected == null) {
-                        boolean prepare = isEnabled(mapping.getEntityType(), EntityEventType.modify, EntityEventPhase.prepare);
-                        if (prepare) projected = new HashMap<>();
-                    }
-                    if (projected != null) {
-                        projected.computeIfAbsent(column.getAlias(), key -> new Object[olds.size()])[newValues.size()] = value;
-                    }
+                        ? PropertyUtils.getProperty(old, property, mapping).orElse(null)
+                        : evaluate.apply(sql, property);
                 }
+                if (value instanceof NullValue) value = null;
+                PropertyUtils.setProperty(data, property, value, mapping);
 
-                PropertyUtils.setProperty(data, column.getAlias(), value, mapping);
-
+                if (prepare && readOnly) {
+                    projected.computeIfAbsent(property, key -> {
+                        Object[] values = new Object[olds.size()];
+                        Arrays.fill(values, NOT_PROJECTED);
+                        return values;
+                    })[newValues.size()] = value;
+                }
             }
             newValues.add(data);
         }
@@ -271,37 +278,8 @@ public class EntityEventListener implements EventListener, Ordered {
             }
             context.set(submittedValuesContextKey, Collections.unmodifiableMap(shared));
         }
-        if (projected != null && !projected.isEmpty()) context.set(nativeValues, projected);
-        projectExpressions(olds, newValues, mapping, context);
+        if (!projected.isEmpty()) context.set(projectedValues, projected);
         return newValues;
-    }
-
-    private static void projectExpressions(List<Object> before, List<Object> after,
-                                           EntityColumnMapping mapping, EventContext context) {
-        var expressions = context.get(updateExpressions).orElse(Collections.emptyMap());
-        var rows = context.get(submittedRows).orElse(null);
-        if (expressions.isEmpty() && rows == null) return;
-        for (int i = 0; i < before.size(); i++) {
-            Object old = before.get(i);
-            Object fresh = after.get(i);
-            expressions.forEach((name, compute) -> project(old, fresh, mapping, name, compute));
-            if (rows != null) {
-                rows.get(i).forEach((name, value) -> {
-                    if (value instanceof UpdateAssignments.Expression expression) {
-                        project(old, fresh, mapping, name, expression);
-                    }
-                });
-            }
-        }
-    }
-
-    private static void project(Object old, Object fresh, EntityColumnMapping mapping,
-                                String name, UnaryOperator<Object> compute) {
-        mapping.getColumnByName(name).ifPresent(column -> {
-            String property = column.getAlias();
-            Object current = PropertyUtils.getProperty(old, property, mapping).orElse(null);
-            PropertyUtils.setProperty(fresh, property, compute.apply(current), mapping);
-        });
     }
 
     protected Map<String, Object> createFullMapping(Object old, EntityColumnMapping mapping) {
@@ -383,12 +361,13 @@ public class EntityEventListener implements EventListener, Ordered {
                 .orElseThrow(UnsupportedOperationException::new);
 
         // prepare 只能回填普通字段，后续事件仍按只读规则展示原子列和排除列。
-        ctx.get(nativeValues).ifPresent(columns -> columns.forEach((property, values) -> {
+        ctx.get(projectedValues).ifPresent(columns -> columns.forEach((property, values) -> {
             for (int i = 0; i < after.size(); i++) {
-                PropertyUtils.setProperty(after.get(i), property, values[i], mapping);
+                if (values[i] != NOT_PROJECTED) {
+                    PropertyUtils.setProperty(after.get(i), property, values[i], mapping);
+                }
             }
         }));
-        projectExpressions(before, after, mapping, ctx);
         var batch = ctx.get(batchValues).orElse(null);
         if (batch != null) {
             for (int i = 0; i < before.size(); i++) {
