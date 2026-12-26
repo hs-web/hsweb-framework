@@ -434,10 +434,8 @@ public class EntityEventListener implements EventListener, Ordered {
                     .get(MappingContextKeys.columnMapping)
                     .orElseThrow(UnsupportedOperationException::new);
             Class entityType = (Class) mapping.getEntityType();
-            if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)
-                && shouldPublishUpdate(context, context.get(MappingContextKeys.result).orElse(null))) {
-                block(sendUpdateEvent(before, after, entityType,
-                    (old, fresh, entityType0) -> new EntityModifyEvent(old, fresh, entityType0, submittedValues(context), context.get(submittedRows).orElse(null))));
+            if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after)) {
+                block(publishModify(context, entityType, context.get(MappingContextKeys.result).orElse(null)));
             }
         }
     }
@@ -497,10 +495,7 @@ public class EntityEventListener implements EventListener, Ordered {
                     (old, fresh, type) -> new EntityBeforeModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))));
             }
             if (after) {
-                holder.after(result -> doAsyncEvent(() -> shouldPublishUpdate(context, result)
-                    ? sendPreparedUpdate(context, entityType,
-                        (old, fresh, type) -> new EntityModifyEvent(old, fresh, type, submittedValues(context), context.get(submittedRows).orElse(null)))
-                    : Mono.empty()));
+                holder.after(result -> doAsyncEvent(() -> publishModify(context, entityType, result)));
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
@@ -538,16 +533,54 @@ public class EntityEventListener implements EventListener, Ordered {
         }
     }
 
-    // 计数无法反推丢失的是哪一行。并发写入使快照失效时，禁止发布部分失真的修改事件。
-    private boolean shouldPublishUpdate(EventContext context, Object result) {
-        if (context.get(batchValues).isEmpty() || !(result instanceof Integer count)) return true;
-        if (count == 0) return false;
-        int expected = context.get(readyToUpdateBeforeContextKey).map(List::size).orElse(0);
-        if (count != expected) {
-            throw new java.util.ConcurrentModificationException(
-                "Batch update expected " + expected + " rows but affected " + count);
+    private Mono<Void> publishModify(EventContext context, Class<Object> type, Object result) {
+        var before = context.get(readyToUpdateBeforeContextKey).orElse(null);
+        var after = context.get(readyToUpdateAfterContextKey).orElse(null);
+        if (before == null || after == null || before.isEmpty()) return Mono.empty();
+        Mono<Void> verify = Mono.empty();
+        if (context.get(batchValues).isPresent() && result instanceof Integer count && count != before.size()) {
+            // 部分驱动仅统计值发生变化的行。只在计数不一致时，按快照主键批量核实目标与写入结果。
+            // 不能复用原 WHERE，更新本身可能改变其中的状态列。
+            if (count > before.size() || count < 0) return Mono.error(conflict(before.size(), count));
+            verify = verifyUpdate(context, before, after, count);
         }
-        return true;
+        return verify.then(Mono.defer(() -> sendUpdateEvent(before, after, type,
+            (old, fresh, entityType) -> new EntityModifyEvent(old, fresh, entityType,
+                submittedValues(context), context.get(submittedRows).orElse(null)))));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Mono<Void> verifyUpdate(EventContext context, List<Object> before, List<Object> after, int count) {
+        var mapping = context.get(MappingContextKeys.columnMapping).orElseThrow();
+        var primary = mapping.getTable().getColumns().stream().filter(RDBColumnMetadata::isPrimaryKey)
+            .findFirst().orElseThrow();
+        String key = mapping.getPropertyByColumnName(primary.getName()).orElseThrow();
+        Function<Object, Object> id = row -> PropertyUtils.getProperty(row, key, mapping).orElseThrow();
+        List<Object> ids = before.stream().map(id).toList();
+        Object repo = context.get(MappingContextKeys.repository).orElseThrow();
+        Mono<List<Object>> rows = repo instanceof SyncRepository
+            ? Mono.fromSupplier(() -> ((SyncRepository<Object, Object>) repo).findById(ids))
+            : ((ReactiveRepository<Object, Object>) repo).findById(ids).collectList();
+        return rows.doOnNext(stored -> {
+            var actual = new HashMap<Object, Object>();
+            stored.forEach(row -> actual.put(id.apply(row), row));
+            for (int i = 0; i < ids.size(); i++) {
+                Object row = actual.get(ids.get(i));
+                if (row == null) throw conflict(ids.size(), count);
+                for (String property : mapping.getColumnPropertyMapping().values()) {
+                    Object old = PropertyUtils.getProperty(before.get(i), property, mapping).orElse(null);
+                    Object expected = PropertyUtils.getProperty(after.get(i), property, mapping).orElse(null);
+                    if (!Objects.deepEquals(old, expected)
+                        && !Objects.deepEquals(expected, PropertyUtils.getProperty(row, property, mapping).orElse(null))) {
+                        throw conflict(ids.size(), count);
+                    }
+                }
+            }
+        }).then();
+    }
+
+    private static ConcurrentModificationException conflict(int expected, int affected) {
+        return new ConcurrentModificationException("Batch update expected " + expected + " rows but affected " + affected);
     }
 
     private Mono<Void> sendPreparedUpdate(EventContext context, Class<Object> entityType,
