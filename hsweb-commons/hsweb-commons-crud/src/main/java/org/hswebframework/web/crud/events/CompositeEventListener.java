@@ -18,6 +18,11 @@ public class CompositeEventListener implements EventListener {
     private List<EventListener> eventListeners = new CopyOnWriteArrayList<>();
 
     @Override
+    public boolean requiresBatchUpdateSnapshot(Class<?> entityType) {
+        return eventListeners.stream().anyMatch(listener -> listener.requiresBatchUpdateSnapshot(entityType));
+    }
+
+    @Override
     public void onEvent(EventType type, EventContext context) {
         for (EventListener eventListener : eventListeners) {
             eventListener.onEvent(type, context);

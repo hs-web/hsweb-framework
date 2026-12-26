@@ -50,6 +50,8 @@ public class EntityEventListener implements EventListener, Ordered {
             ContextKey.of(MappingContextKeys.UPDATE_EXPRESSIONS);
     private static final ContextKey<Function<Object, Map<String, Object>>> batchValues =
         ContextKey.of(MappingContextKeys.BATCH_UPDATE_VALUES);
+    private static final ContextKey<Supplier<List<Object>>> batchSnapshot =
+        ContextKey.of(MappingContextKeys.BATCH_UPDATE_SNAPSHOT);
     private static final ContextKey<List<Map<String, Object>>> submittedRows = ContextKey.of("entitySubmittedRows");
     private static final ContextKey<Map<String, Object[]>> projectedValues = ContextKey.of("entityProjectedValues");
     // 同一列可能只有部分行是表达式，不能把普通赋值与表达式求出的 SQL NULL 混为一谈。
@@ -459,6 +461,13 @@ public class EntityEventListener implements EventListener, Ordered {
     }
 
 
+    @Override
+    public boolean requiresBatchUpdateSnapshot(Class<?> entityType) {
+        return Entity.class.isAssignableFrom(entityType) && listenerConfigure.isEnabled((Class) entityType)
+            && isEnabled(entityType, EntityEventType.modify,
+                         EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after);
+    }
+
     protected void handleUpdateBefore(DSLUpdate<?, ?> update, EventContext context) {
         Object repo = context.get(MappingContextKeys.repository).orElse(null);
         EntityColumnMapping mapping = context
@@ -473,11 +482,11 @@ public class EntityEventListener implements EventListener, Ordered {
             boolean after = isEnabled(entityType, EntityEventType.modify, EntityEventPhase.after);
             if (!prepare && !before && !after) return;
 
-            holder.before(doAsyncEvent(() -> ((ReactiveRepository<Object, ?>) repo)
-                .createQuery()
-                .setParam(update.toQueryParam())
-                .fetch()
-                .collectList()
+            holder.before(doAsyncEvent(() -> context.get(batchSnapshot)
+                .map(Supplier::get)
+                .map(Mono::just)
+                .orElseGet(() -> ((ReactiveRepository<Object, ?>) repo)
+                    .createQuery().setParam(update.toQueryParam()).fetch().collectList())
                 .flatMap(rows -> {
                     if (rows.isEmpty()) return Mono.empty();
                     List<Object> changed = createAfterData(rows, context);
@@ -499,9 +508,10 @@ public class EntityEventListener implements EventListener, Ordered {
             }
         } else if (repo instanceof SyncRepository) {
             if (isEnabled(entityType, EntityEventType.modify, EntityEventPhase.prepare, EntityEventPhase.before, EntityEventPhase.after)) {
-                QueryParam param = update.toQueryParam();
                 SyncRepository<Object, ?> syncRepository = ((SyncRepository<Object, ?>) repo);
-                List<Object> before = syncRepository.createQuery().setParam(param).fetch();
+                List<Object> before = context.get(batchSnapshot)
+                    .map(Supplier::get)
+                    .orElseGet(() -> syncRepository.createQuery().setParam(update.toQueryParam()).fetch());
                 if (before.isEmpty()) {
                     return;
                 }

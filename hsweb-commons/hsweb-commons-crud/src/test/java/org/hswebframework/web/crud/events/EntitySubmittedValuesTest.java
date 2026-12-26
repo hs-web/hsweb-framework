@@ -53,6 +53,20 @@ public class EntitySubmittedValuesTest {
     }
 
     @Test
+    public void onlyEnabledModifyListenersRequestBatchSnapshots() {
+        var config = new DefaultEntityEventListenerConfigure();
+        var listeners = new CompositeEventListener();
+        listeners.addListener((type, context) -> {});
+        assertFalse(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
+        listeners.addListener(new EntityEventListener(event -> {}, config));
+        assertFalse(listeners.requiresBatchUpdateSnapshot(String.class));
+        config.enable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.prepare);
+        assertTrue(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
+        config.disable(EventTestEntity.class, EntityEventType.modify, EntityEventPhase.values());
+        assertFalse(listeners.requiresBatchUpdateSnapshot(EventTestEntity.class));
+    }
+
+    @Test
     public void customInvokerSharesOneCompleteMutableMappingPerRow() {
         var listener = new EntityEventListener(event -> {}, new DefaultEntityEventListenerConfigure());
         listener.setExpressionInvoker((sql, mapping, row) -> {
