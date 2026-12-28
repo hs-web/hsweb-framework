@@ -2,6 +2,7 @@ package org.hswebframework.web.bean;
 
 import lombok.AllArgsConstructor;
 import lombok.Getter;
+import org.hswebframework.web.proxy.Proxy;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -9,6 +10,17 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class FastBeanCopierReadOnlyTest {
+
+    @Test
+    public void copiesGetterFromGeneratedClass() throws Exception {
+        Object bean = Proxy.create(Object.class)
+                           .addMethod("public int getCode(){return 42;}")
+                           .newInstance();
+        Class<?> type = bean.getClass();
+        String resource = type.getName().replace('.', '/') + ".class";
+        Assert.assertTrue(type.getClassLoader().getResources(resource).hasMoreElements());
+        Assert.assertEquals(Map.of("code", 42), FastBeanCopier.copy(bean, new LinkedHashMap<>()));
+    }
 
     @Test
     public void getterOnlySourceCopiesToMapAndWritableBean() {

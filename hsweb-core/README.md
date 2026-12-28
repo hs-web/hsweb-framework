@@ -27,6 +27,8 @@
 
 实现位于 `hsweb-core/src/main/java/org/hswebframework/web/bean/FastBeanCopier.java`，使用独立的 `PropertyUtilsBean` 和内省扩展点，不修改全局 BeanUtils 配置，复用现有代码生成、类型转换和缓存。
 
+`Proxy` 生成的类可作为后续动态编译的依赖。其类加载器保留自身生成的字节码并提供对应的 `.class` 资源，各次编译仍使用独立的 Javassist 类池。
+
 `Converter.convert(value, ResolvableType)` 保留完整目标类型；默认转换器递归绑定 Map、集合和数组，
 支持 `Map<String,List<Record>>` 及泛型 Bean/record 的类型变量。生成的 copier 缓存属性类型元信息，
 不在每次复制时反射，也不新增全局类型注册表。旧 Class/Class[] 转换契约保留；
