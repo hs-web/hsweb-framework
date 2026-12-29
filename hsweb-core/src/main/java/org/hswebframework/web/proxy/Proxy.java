@@ -33,6 +33,7 @@ public class Proxy<I> extends URLClassLoader {
 
     private final Set<ClassLoader> loaders = new LinkedHashSet<>();
     private Class<I> targetClass;
+    private byte[] generatedBytes;
 
     @SneakyThrows
     public static <I> Proxy<I> create(Class<I> superClass, Class<?>[] classPaths, String... classPathString) {
@@ -59,8 +60,20 @@ public class Proxy<I> extends URLClassLoader {
         return super.loadClass(name);
     }
 
+    // 后续生成的类使用独立 ClassPool，需要通过来源类加载器读取动态类型的字节码。
+    private URL generatedResource(String name) {
+        if (generatedBytes != null && name.equals(classFullName.replace('.', '/') + ".class")) {
+            return new ByteArrayClassPath(classFullName, generatedBytes).find(classFullName);
+        }
+        return null;
+    }
+
     @Override
     public URL getResource(String name) {
+        URL generated = generatedResource(name);
+        if (generated != null) {
+            return generated;
+        }
         for (ClassLoader loader : loaders) {
             URL resource = loader.getResource(name);
             if (resource != null) {
@@ -72,6 +85,10 @@ public class Proxy<I> extends URLClassLoader {
 
     @Override
     public Enumeration<URL> getResources(String name) throws IOException {
+        URL generated = generatedResource(name);
+        if (generated != null) {
+            return Collections.enumeration(Collections.singleton(generated));
+        }
         @SuppressWarnings("all")
         Enumeration<URL>[] tmp = (Enumeration<URL>[]) new Enumeration<?>[loaders.size()];
 
@@ -258,6 +275,7 @@ public class Proxy<I> extends URLClassLoader {
             try {
                 byte[] code = target.toBytecode();
                 targetClass = (Class) defineClass(null, code, 0, code.length);
+                generatedBytes = code;
             } finally {
                 // Generated instances retain this class loader, not Javassist's generation metadata.
                 ctClass = null;
