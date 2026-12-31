@@ -658,6 +658,11 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
         }
 
         @Override
+        protected SqlFragments createNullTermFragments(QueryOperatorParameter parameter, Term term) {
+            return createTermFragments(parameter, term);
+        }
+
+        @Override
         public SqlFragments createTermFragments(QueryOperatorParameter parameter, Term term) {
             QueryAnalyzerImpl impl = QueryAnalyzerImpl.this;
             Dialect dialect = impl.database.getMetadata().getDialect();
@@ -667,6 +672,7 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
 
             Column col = impl.findColumn(column).orElse(null);
             if (col == null) {
+                if (term.getValue() == null) return EmptySqlFragments.INSTANCE;
                 throw new IllegalArgumentException("undefined column [" + column + "]");
             }
 
@@ -694,6 +700,9 @@ class QueryAnalyzerImpl implements FromItemVisitor, SelectItemVisitor, SelectVis
                 col.metadata != null && !col.metadata.realNameDetected());
 
             var feature = metadata.findFeature(createFeatureId(term.getTermType()));
+            if (term.getValue() == null && !feature.map(TermFragmentBuilder::supportsNullValue).orElse(false)) {
+                return EmptySqlFragments.INSTANCE;
+            }
             if (feature.isPresent()) {
                 return feature.get().createFragments(fullName, col.metadata, term, parameter);
             }
