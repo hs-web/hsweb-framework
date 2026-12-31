@@ -10,6 +10,10 @@
 
 所有参与并行初始化的节点须使用相同锁协议和支持事务 DDL 的数据库。升级时停止旧节点的自动建表或错开启动，不兼容的结构变更应提前迁移。关闭自动建表时不会获取锁。
 
+## 动态 SQL 的无值条件
+
+`QueryAnalyzer` 重写查询和计数时按实际列上注册的 EasyORM 操作符处理空值。判空、空串条件可省略比较值，普通比较仍跳过空值。自定义操作符可通过 `TermFragmentBuilder.supportsNullValue()` 声明支持。
+
 # 功能,特性
 
 - [x] 基于[r2dbc](https://github.com/r2dbc) ,[easy-orm](https://github.com/hs-web/hsweb-easy-orm/tree/4.0.x) 的通用响应式CRUD

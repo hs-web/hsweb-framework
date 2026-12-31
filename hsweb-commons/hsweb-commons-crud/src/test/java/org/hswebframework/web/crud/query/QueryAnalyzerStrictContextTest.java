@@ -80,6 +80,38 @@ public class QueryAnalyzerStrictContextTest {
         assertArrayEquals(new Object[]{"value"}, analyzer.refactor(legacy).getParameters());
     }
 
+    @Test
+    public void refactorAndCountHonorTheResolvedOperatorsNullContract() {
+        var database = new RDBDatabaseMetadata(Dialect.H2);
+        var schema = new RDBSchemaMetadata("PUBLIC");
+        database.addSchema(schema);
+        database.setCurrentSchema(schema);
+        var source = table(schema, "source");
+        source.getColumnNow("id").addFeature(new AbstractTermFragmentBuilder("present", "present") {
+            @Override
+            public boolean supportsNullValue() {
+                return true;
+            }
+
+            @Override
+            public SqlFragments createFragments(String name, RDBColumnMetadata column, Term term) {
+                assertNull(term.getValue());
+                return SqlFragments.of(name, "is not null");
+            }
+        });
+        var analyzer = new DefaultQueryHelper(DefaultDatabaseOperator.of(database)).analysis("select s.id from source s");
+        var query = QueryParamEntity.of().noPaging();
+        var group = new Term().and("id", "isnull", null).or("id", "present", null);
+        query.getTerms().add(Term.of("id", "eq", null));
+        query.getTerms().add(group);
+        for (var request : List.of(analyzer.refactor(query), analyzer.refactorCount(query))) {
+            String sql = request.getSql().toLowerCase(Locale.ROOT);
+            assertTrue(sql, sql.contains("is null") && sql.contains(" or ") && sql.contains("is not null"));
+            assertEquals(0, request.getParameters().length);
+        }
+        assertNull(group.getTerms().get(0).getValue());
+    }
+
     private RDBTableMetadata table(RDBSchemaMetadata schema, String name) {
         var table = schema.newTable(name); var column = table.newColumn(); column.setName("id");
         column.setType(JdbcDataType.of(java.sql.JDBCType.VARCHAR, String.class)); table.addColumn(column);
