@@ -77,7 +77,8 @@ public @interface Resource {
     ResourceAction[] actions() default {};
 
     /**
-     * @return 多个操作控制逻辑
+     * @return 同一资源的多动作校验逻辑。默认和 {@link Logical#AND} 要求全部满足，
+     * 显式指定 {@link Logical#OR} 时满足任一动作即可。
      */
     Logical logical() default Logical.DEFAULT;
 

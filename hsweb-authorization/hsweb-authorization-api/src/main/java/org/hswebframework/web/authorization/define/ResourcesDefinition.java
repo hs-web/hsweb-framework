@@ -79,7 +79,7 @@ public class ResourcesDefinition {
         }
         if (size == 1) {
             for (ResourceDefinition resource : resources) {
-                if (authentication.hasPermission(resource.getId(), resource.getActionIds())) {
+                if (hasPermission(authentication, resource)) {
                     return true;
                 }
             }
@@ -89,11 +89,21 @@ public class ResourcesDefinition {
         if (logical == Logical.AND) {
             return resources
                 .stream()
-                .allMatch(resource -> authentication.hasPermission(resource.getId(), resource.getActionIds()));
+                .allMatch(resource -> hasPermission(authentication, resource));
         }
 
         return resources
             .stream()
-            .anyMatch(resource -> authentication.hasPermission(resource.getId(), resource.getActionIds()));
+            .anyMatch(resource -> hasPermission(authentication, resource));
+    }
+
+    private static boolean hasPermission(Authentication authentication, ResourceDefinition resource) {
+        Set<String> actions = resource.getActionIds();
+        if (resource.getLogical() == Logical.OR && actions.size() > 1) {
+            return actions
+                .stream()
+                .anyMatch(action -> authentication.hasPermission(resource.getId(), Collections.singleton(action)));
+        }
+        return authentication.hasPermission(resource.getId(), actions);
     }
 }
